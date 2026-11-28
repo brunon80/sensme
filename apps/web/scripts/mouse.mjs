@@ -58,6 +58,48 @@ const captionText = () => page.evaluate(() => document.querySelector(".captions"
 // .carousel-name carries a mirrored reflection span: read only the label.
 const carName = () => page.evaluate(() => (document.querySelector(".carousel-name")?.firstChild?.textContent ?? "").trim());
 
+// Card interaction helpers (Phase 2): with the Three.js card renderer
+// active the DOM cards are invisible proxies (Playwright refuses to click
+// hidden elements), so clicks and measurements use the projected
+// screen-space rects from the renderer snapshot (window.__moodwave.cards3d).
+// Falls back to DOM rects when the legacy renderer is active (?domcards=1).
+async function cardRect(idx) {
+  const r = await page.evaluate((idx) => {
+    const s = window.__moodwave?.cards3d?.();
+    if (s && s.mode === "three") {
+      const c = s.cards.find((c) => c.queueIdx === idx);
+      return c ? c.rect : null;
+    }
+    const el = document.querySelector(`.np-track[data-np-idx="${idx}"]`);
+    if (!el) return null;
+    const b = el.getBoundingClientRect();
+    return { x: b.x, y: b.y, w: b.width, h: b.height };
+  }, idx);
+  if (!r) throw new Error(`card rect for queue index ${idx}: not found`);
+  return r;
+}
+// Wait until the card set stops moving (morph settled): snapshot-based
+// replacement for Playwright's DOM actionability checks.
+async function settle() {
+  await page.waitForFunction(
+    () => {
+      const s = window.__moodwave?.cards3d?.();
+      if (!s || s.mode !== "three") return true;
+      const key = JSON.stringify(s.cards.map((c) => [c.queueIdx, Math.round(c.rect.x), Math.round(c.rect.y), Math.round(c.rect.w)]));
+      const same = window.__lastCardsKey === key;
+      window.__lastCardsKey = key;
+      return same;
+    },
+    null,
+    { timeout: 3000 },
+  );
+}
+async function clickCard(idx) {
+  await settle();
+  const r = await cardRect(idx);
+  await page.mouse.click(r.x + r.w / 2, r.y + r.h / 2);
+}
+
 // 1. Desktop caption chips are real buttons (UI_SPEC §9).
 const capButtons = await page.evaluate(() => document.querySelectorAll("button.cap-btn").length);
 if (capButtons < 7) throw new Error(`desktop caption buttons: ${capButtons}, want >= 7`);
@@ -70,35 +112,35 @@ await page.waitForFunction(() => (document.querySelector(".captions")?.innerText
 ok("wheel down stages the next candidate (L/R two-step preserved)");
 await page.mouse.wheel(0, -120);
 await page.waitForFunction(() => document.querySelector('[data-np-idx="0"].np-track') !== null, null, { timeout: 5000 });
-await page.locator('.np-track[data-np-idx="0"]').click();
+await clickCard(0);
 await page.waitForFunction(() => !(document.querySelector(".captions")?.innerText ?? "").includes("Confirm"), null, { timeout: 5000 });
 if (!(await captionText()).includes("Pause")) throw new Error("confirming the candidate did not start playback");
 ok("clicking the big card confirms the candidate and plays");
 
 // 3. Clicking a side card stages it directly, clicking it again (now the
 //    big card) confirms.
-await page.locator('.np-track[data-np-idx="1"]').click();
+await clickCard(1);
 await page.waitForFunction(() => (document.querySelector(".captions")?.innerText ?? "").includes("Confirm"), null, { timeout: 5000 });
-await page.locator('.np-track[data-np-idx="1"]').click();
+await clickCard(1);
 await page.waitForFunction(() => (document.querySelector(".captions")?.innerText ?? "").includes("Pause"), null, { timeout: 5000 });
 ok("side-card click stages, big-card click confirms");
 
 // 3b. Press-hold-drag scrubs the stack and snaps to the nearest track: a
 //     full drag stages the prev candidate; a sub-half drag springs back
 //     and its trailing click is swallowed (playback keeps running).
-const big1 = await page.locator('.np-track[data-np-idx="1"]').boundingBox();
-await page.mouse.move(big1.x + big1.width / 2, big1.y + big1.height / 2);
+const big1 = await cardRect(1);
+await page.mouse.move(big1.x + big1.w / 2, big1.y + big1.h / 2);
 await page.mouse.down();
-await page.mouse.move(big1.x + big1.width / 2 + 400, big1.y + big1.height / 2, { steps: 12 });
+await page.mouse.move(big1.x + big1.w / 2 + 400, big1.y + big1.h / 2, { steps: 12 });
 await page.mouse.up();
 await page.waitForFunction(() => (document.querySelector(".captions")?.innerText ?? "").includes("Confirm"), null, { timeout: 5000 });
 ok("drag right snaps to the prev track (candidate staged)");
-await page.locator('.np-track[data-np-idx="0"]').click();
+await clickCard(0);
 await page.waitForFunction(() => (document.querySelector(".captions")?.innerText ?? "").includes("Pause"), null, { timeout: 5000 });
-const big0 = await page.locator('.np-track[data-np-idx="0"]').boundingBox();
-await page.mouse.move(big0.x + big0.width / 2, big0.y + big0.height / 2);
+const big0 = await cardRect(0);
+await page.mouse.move(big0.x + big0.w / 2, big0.y + big0.h / 2);
 await page.mouse.down();
-await page.mouse.move(big0.x + big0.width / 2 - 60, big0.y + big0.height / 2, { steps: 6 });
+await page.mouse.move(big0.x + big0.w / 2 - 60, big0.y + big0.h / 2, { steps: 6 });
 await page.mouse.up();
 await page.waitForTimeout(450);
 const after = await captionText();

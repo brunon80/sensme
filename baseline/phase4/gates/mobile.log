@@ -1,0 +1,10 @@
+  ✓ portrait: rotate overlay visible
+  ✓ manifest declares orientation=landscape
+  ✓ landscape: rotate overlay hidden
+  ✓ swipe left stages next candidate
+  ✓ tap confirms candidate and starts playback
+  ✓ caption chip button pauses playback
+  ✓ vertical swipe opens channel carousel
+  ✓ carousel swipe moves columns
+  ✓ tile tap enters channel and plays
+MOBILE GATE OK

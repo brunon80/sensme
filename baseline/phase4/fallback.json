@@ -1,0 +1,88 @@
+{
+ "threeD": {
+  "cards3dMode": "three",
+  "sceneDiag": {
+   "textures": 4,
+   "geometries": 2,
+   "programs": 5,
+   "calls": 12,
+   "contextLost": false,
+   "rt": {
+    "w": 1280,
+    "h": 720
+   }
+  },
+  "tracks": 4,
+  "visibleTracks": 0,
+  "proxyTracks": 4,
+  "canvas2d": false,
+  "title": "tone0",
+  "refl": [
+   [
+    146,
+    127,
+    108
+   ],
+   [
+    114,
+    43,
+    24
+   ]
+  ],
+  "titleChanged": true,
+  "errors": []
+ },
+ "domcards": {
+  "cards3dMode": "dom",
+  "sceneDiag": {
+   "textures": 2,
+   "geometries": 1,
+   "programs": 1,
+   "calls": 1,
+   "contextLost": false,
+   "rt": null
+  },
+  "tracks": 4,
+  "visibleTracks": 4,
+  "proxyTracks": 0,
+  "canvas2d": false,
+  "title": "tone0",
+  "refl": [
+   [
+    167,
+    151,
+    134
+   ],
+   [
+    112,
+    43,
+    23
+   ]
+  ],
+  "titleChanged": true,
+  "errors": []
+ },
+ "noWebGL": {
+  "cards3dMode": "dom",
+  "sceneDiag": null,
+  "tracks": 4,
+  "visibleTracks": 4,
+  "proxyTracks": 0,
+  "canvas2d": true,
+  "title": "tone0",
+  "refl": [
+   [
+    109,
+    96,
+    84
+   ],
+   [
+    81,
+    28,
+    17
+   ]
+  ],
+  "titleChanged": true,
+  "errors": []
+ }
+}

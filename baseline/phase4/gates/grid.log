@@ -1,0 +1,7 @@
+  ✓ boot lands on the current time-of-day channel
+  ✓ boot starts playback
+  ✓ grid order: top morning·energetic·mellow·emotional·dance·favourites, bottom shuffle·relax·upbeat·lounge·extreme·newly
+  ✓ one time-of-day card, switching at 00/05/10/16/19
+  ✓ menu View Settings → All Day Channels ON (persisted across reload): all five lead the top row
+  ✓ selection preserved across the time-of-day rollover
+GRID GATE OK

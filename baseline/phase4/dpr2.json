@@ -1,0 +1,2 @@
+{"refl":true,"stat":{"mean":125.81,"p50":133},"trans":{"mean":126.63,"p50":134},"cpu":{"n":254,"mean":0.693,"p50":0,"p95":1,"max":27},"scene":{"textures":4,"geometries":2,"programs":5,"calls":6,"contextLost":false,"rt":{"w":2560,"h":1440}},"errors":[]}
+{"refl":false,"stat":{"mean":127.97,"p50":133},"trans":{"mean":123.98,"p50":132},"cpu":{"n":257,"mean":0.677,"p50":0,"p95":1,"max":24},"scene":{"textures":4,"geometries":2,"programs":3,"calls":6,"contextLost":false,"rt":null},"errors":[]}

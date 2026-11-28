@@ -217,6 +217,17 @@
 .nowplaying.dragging .np-track {
   transition: none;
 }
+/* Three.js card renderer (Phase 2): the DOM card becomes an invisible
+   proxy — it keeps its projected layout box (the reflection bridge scrapes
+   it, automation reads it) but never paints and never receives pointer
+   events (clicks are raycast onto the 3D planes instead). Its transform
+   is driven by the card renderer's tween loop every frame, so the CSS
+   transition is off: the proxy must mirror the 3D mesh exactly. */
+.np-track.np-proxy {
+  visibility: hidden;
+  pointer-events: none;
+  transition: none;
+}
 .np-track img {
   width: 100%;
   height: 100%;

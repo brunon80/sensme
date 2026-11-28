@@ -1,0 +1,602 @@
+[
+ {
+  "viewport": "480x272",
+  "dpr": 1,
+  "reflection": true,
+  "frames": {
+   "static": {
+    "n": 147,
+    "mean": 15.99,
+    "p50": 16,
+    "p95": 17
+   },
+   "transition": {
+    "n": 147,
+    "mean": 15.98,
+    "p50": 16,
+    "p95": 17
+   },
+   "drag": {
+    "n": 147,
+    "mean": 16.03,
+    "p50": 16,
+    "p95": 18
+   }
+  },
+  "cpu": {
+   "static": {
+    "n": 287,
+    "mean": 0.544,
+    "p50": 0,
+    "p95": 1,
+    "max": 17
+   },
+   "transition": {
+    "n": 300,
+    "mean": 0.22,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   },
+   "drag": {
+    "n": 300,
+    "mean": 0.24,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   }
+  },
+  "mem": {
+   "before": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 5,
+     "calls": 12,
+     "contextLost": false,
+     "rt": {
+      "w": 480,
+      "h": 272
+     }
+    }
+   },
+   "after": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 5,
+     "calls": 9,
+     "contextLost": false,
+     "rt": {
+      "w": 480,
+      "h": 272
+     }
+    }
+   }
+  }
+ },
+ {
+  "viewport": "960x544",
+  "dpr": 1,
+  "reflection": true,
+  "frames": {
+   "static": {
+    "n": 147,
+    "mean": 24.57,
+    "p50": 21,
+    "p95": 46
+   },
+   "transition": {
+    "n": 147,
+    "mean": 24.26,
+    "p50": 19,
+    "p95": 47
+   },
+   "drag": {
+    "n": 147,
+    "mean": 24.26,
+    "p50": 20,
+    "p95": 46
+   }
+  },
+  "cpu": {
+   "static": {
+    "n": 300,
+    "mean": 0.3,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   },
+   "transition": {
+    "n": 300,
+    "mean": 0.27,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   },
+   "drag": {
+    "n": 300,
+    "mean": 0.24,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   }
+  },
+  "mem": {
+   "before": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 5,
+     "calls": 9,
+     "contextLost": false,
+     "rt": {
+      "w": 960,
+      "h": 544
+     }
+    }
+   },
+   "after": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 5,
+     "calls": 6,
+     "contextLost": false,
+     "rt": {
+      "w": 960,
+      "h": 544
+     }
+    }
+   }
+  }
+ },
+ {
+  "viewport": "1280x720",
+  "dpr": 1,
+  "reflection": true,
+  "frames": {
+   "static": {
+    "n": 147,
+    "mean": 33.79,
+    "p50": 34,
+    "p95": 63
+   },
+   "transition": {
+    "n": 147,
+    "mean": 33.82,
+    "p50": 34,
+    "p95": 65
+   },
+   "drag": {
+    "n": 147,
+    "mean": 33.65,
+    "p50": 33,
+    "p95": 64
+   }
+  },
+  "cpu": {
+   "static": {
+    "n": 300,
+    "mean": 0.28,
+    "p50": 0,
+    "p95": 1,
+    "max": 3
+   },
+   "transition": {
+    "n": 300,
+    "mean": 0.317,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   },
+   "drag": {
+    "n": 300,
+    "mean": 0.317,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   }
+  },
+  "mem": {
+   "before": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 5,
+     "calls": 9,
+     "contextLost": false,
+     "rt": {
+      "w": 1280,
+      "h": 720
+     }
+    }
+   },
+   "after": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 5,
+     "calls": 9,
+     "contextLost": false,
+     "rt": {
+      "w": 1280,
+      "h": 720
+     }
+    }
+   }
+  }
+ },
+ {
+  "viewport": "1920x1080",
+  "dpr": 1,
+  "reflection": true,
+  "frames": {
+   "static": {
+    "n": 147,
+    "mean": 72.32,
+    "p50": 73,
+    "p95": 144
+   },
+   "transition": {
+    "n": 147,
+    "mean": 69.8,
+    "p50": 70,
+    "p95": 138
+   },
+   "drag": {
+    "n": 147,
+    "mean": 70.99,
+    "p50": 71,
+    "p95": 138
+   }
+  },
+  "cpu": {
+   "static": {
+    "n": 300,
+    "mean": 0.357,
+    "p50": 0,
+    "p95": 1,
+    "max": 6
+   },
+   "transition": {
+    "n": 300,
+    "mean": 0.357,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   },
+   "drag": {
+    "n": 300,
+    "mean": 0.267,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   }
+  },
+  "mem": {
+   "before": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 5,
+     "calls": 9,
+     "contextLost": false,
+     "rt": {
+      "w": 1920,
+      "h": 1080
+     }
+    }
+   },
+   "after": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 5,
+     "calls": 6,
+     "contextLost": false,
+     "rt": {
+      "w": 1920,
+      "h": 1080
+     }
+    }
+   }
+  }
+ },
+ {
+  "viewport": "480x272",
+  "dpr": 1,
+  "reflection": false,
+  "frames": {
+   "static": {
+    "n": 147,
+    "mean": 15.99,
+    "p50": 16,
+    "p95": 18
+   },
+   "transition": {
+    "n": 147,
+    "mean": 16.1,
+    "p50": 16,
+    "p95": 17
+   },
+   "drag": {
+    "n": 147,
+    "mean": 15.99,
+    "p50": 16,
+    "p95": 17
+   }
+  },
+  "cpu": {
+   "static": {
+    "n": 281,
+    "mean": 0.431,
+    "p50": 0,
+    "p95": 1,
+    "max": 13
+   },
+   "transition": {
+    "n": 300,
+    "mean": 0.183,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   },
+   "drag": {
+    "n": 300,
+    "mean": 0.19,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   }
+  },
+  "mem": {
+   "before": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 3,
+     "calls": 12,
+     "contextLost": false,
+     "rt": null
+    }
+   },
+   "after": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 3,
+     "calls": 9,
+     "contextLost": false,
+     "rt": null
+    }
+   }
+  }
+ },
+ {
+  "viewport": "960x544",
+  "dpr": 1,
+  "reflection": false,
+  "frames": {
+   "static": {
+    "n": 147,
+    "mean": 22.89,
+    "p50": 18,
+    "p95": 46
+   },
+   "transition": {
+    "n": 147,
+    "mean": 22.21,
+    "p50": 18,
+    "p95": 45
+   },
+   "drag": {
+    "n": 147,
+    "mean": 22.91,
+    "p50": 18,
+    "p95": 45
+   }
+  },
+  "cpu": {
+   "static": {
+    "n": 300,
+    "mean": 0.227,
+    "p50": 0,
+    "p95": 1,
+    "max": 2
+   },
+   "transition": {
+    "n": 300,
+    "mean": 0.13,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   },
+   "drag": {
+    "n": 300,
+    "mean": 0.173,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   }
+  },
+  "mem": {
+   "before": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 3,
+     "calls": 9,
+     "contextLost": false,
+     "rt": null
+    }
+   },
+   "after": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 3,
+     "calls": 6,
+     "contextLost": false,
+     "rt": null
+    }
+   }
+  }
+ },
+ {
+  "viewport": "1280x720",
+  "dpr": 1,
+  "reflection": false,
+  "frames": {
+   "static": {
+    "n": 147,
+    "mean": 33.41,
+    "p50": 34,
+    "p95": 64
+   },
+   "transition": {
+    "n": 147,
+    "mean": 33.32,
+    "p50": 33,
+    "p95": 64
+   },
+   "drag": {
+    "n": 147,
+    "mean": 33.33,
+    "p50": 33,
+    "p95": 63
+   }
+  },
+  "cpu": {
+   "static": {
+    "n": 300,
+    "mean": 0.26,
+    "p50": 0,
+    "p95": 1,
+    "max": 5
+   },
+   "transition": {
+    "n": 300,
+    "mean": 0.237,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   },
+   "drag": {
+    "n": 300,
+    "mean": 0.22,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   }
+  },
+  "mem": {
+   "before": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 3,
+     "calls": 9,
+     "contextLost": false,
+     "rt": null
+    }
+   },
+   "after": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 3,
+     "calls": 9,
+     "contextLost": false,
+     "rt": null
+    }
+   }
+  }
+ },
+ {
+  "viewport": "1920x1080",
+  "dpr": 1,
+  "reflection": false,
+  "frames": {
+   "static": {
+    "n": 147,
+    "mean": 69.35,
+    "p50": 70,
+    "p95": 137
+   },
+   "transition": {
+    "n": 147,
+    "mean": 70.44,
+    "p50": 70,
+    "p95": 140
+   },
+   "drag": {
+    "n": 147,
+    "mean": 68.61,
+    "p50": 69,
+    "p95": 137
+   }
+  },
+  "cpu": {
+   "static": {
+    "n": 300,
+    "mean": 0.25,
+    "p50": 0,
+    "p95": 1,
+    "max": 7
+   },
+   "transition": {
+    "n": 300,
+    "mean": 0.233,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   },
+   "drag": {
+    "n": 300,
+    "mean": 0.2,
+    "p50": 0,
+    "p95": 1,
+    "max": 1
+   }
+  },
+  "mem": {
+   "before": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 3,
+     "calls": 9,
+     "contextLost": false,
+     "rt": null
+    }
+   },
+   "after": {
+    "heapMB": 0,
+    "scene": {
+     "textures": 4,
+     "geometries": 2,
+     "programs": 3,
+     "calls": 6,
+     "contextLost": false,
+     "rt": null
+    }
+   }
+  }
+ }
+]

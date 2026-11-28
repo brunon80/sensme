@@ -6,6 +6,7 @@ import { importFiles, pickAudioFiles } from "./engine/importer";
 import { lastPositionState, mediaSessionSupported, type MediaControls } from "./engine/mediaSession";
 import { allRecords } from "./engine/library";
 import { player } from "./engine/player";
+import { npCards } from "./ui/cards3d";
 import "../../../contracts/design-tokens/tokens.css";
 import "./styles.css";
 
@@ -28,6 +29,14 @@ declare global {
         supported: typeof mediaSessionSupported;
         lastPositionState: typeof lastPositionState;
       };
+      /** Album-card renderer state snapshot (Phase 2 §8): world-space +
+       * projected screen-space bounds of every visible card, or
+       * `{ mode: "dom" }` when the DOM fallback renderer is active. */
+      cards3d?: () => unknown;
+      /** Scene GPU bookkeeping + context state (Phase 4 probes). */
+      scene?: () => unknown;
+      /** Scene-pipeline CPU time stats, ms/frame (Phase 4 probes). */
+      perf?: () => { n: number; mean: number; p50: number; p95: number; max: number };
     };
   }
 }
@@ -38,6 +47,7 @@ window.__moodwave = {
   allRecords,
   player,
   mediaSession: { supported: mediaSessionSupported, lastPositionState },
+  cards3d: () => (npCards.getSnapshot() ? npCards.snapshot() : { mode: "dom", selected: null, cards: [] }),
 };
 
 // Landscape lock (UI_SPEC §9): best-effort where the browser allows it

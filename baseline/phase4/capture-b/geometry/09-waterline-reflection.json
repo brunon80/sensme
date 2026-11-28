@@ -1,0 +1,25 @@
+{
+  "autoplay": true,
+  "waterlineY": 0.55,
+  "waterlinePx": 594,
+  "cardReflect": null,
+  "npStepMs": 520,
+  "bigCard": {
+    "npIdx": "1",
+    "rect": {
+      "x": 116.54,
+      "y": 211.95,
+      "w": 640.66,
+      "h": 679.64
+    },
+    "transformMatrix": "matrix3d(0.933688, 0, -0.572165, 0, 0, 1, 0, 0, 0.522499, 0, 0.85264, 0, 106.803, 216.003, 0, 1)",
+    "npX": "441.6px",
+    "npY": "550.8px",
+    "npScale": "1",
+    "npTilt": "31.5deg",
+    "opacity": "1",
+    "zIndex": "10",
+    "hasImg": true,
+    "transition": "none"
+  }
+}

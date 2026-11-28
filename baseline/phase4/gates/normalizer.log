@@ -1,0 +1,5 @@
+  ✓ loudness peak=0.129 rms=0.088 gain=1.130
+  ✓ playback gain = record normalizerGain (setting ON)
+  ✓ toggle OFF restores unity gain live
+  ✓ setting persists across reload (OFF stays OFF)
+NORMALIZER GATE OK

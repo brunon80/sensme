@@ -1,0 +1,13 @@
+  ✓ caption chips render as buttons on desktop
+  ✓ wheel down stages the next candidate (L/R two-step preserved)
+  ✓ clicking the big card confirms the candidate and plays
+  ✓ side-card click stages, big-card click confirms
+  ✓ drag right snaps to the prev track (candidate staged)
+  ✓ sub-half drag springs back to the nearest track (click swallowed)
+  ✓ Options caption chip opens the settings menu
+  ✓ wheel steps the channel grid one column
+  ✓ drag left snaps to the next column (stays on the grid)
+  ✓ clicking a tile moves the selection
+  ✓ clicking the selected tile enters the channel and plays
+  ✓ empty channels stay dimmed and unclickable
+MOUSE GATE OK

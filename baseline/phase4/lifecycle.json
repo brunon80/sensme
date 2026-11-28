@@ -1,0 +1,69 @@
+{
+ "afterBoot": {
+  "scene": {
+   "textures": 25,
+   "geometries": 2,
+   "programs": 5,
+   "calls": 33,
+   "contextLost": false,
+   "rt": {
+    "w": 1280,
+    "h": 720
+   }
+  },
+  "cards": {
+   "cacheSize": 11,
+   "live": 11
+  },
+  "heapMB": 6.7
+ },
+ "textureCountByLap": [
+  {
+   "textures": 29,
+   "cacheSize": 40,
+   "liveCards": 2
+  },
+  {
+   "textures": 29,
+   "cacheSize": 40,
+   "liveCards": 11
+  }
+ ],
+ "afterResizeChurn": {
+  "scene": {
+   "textures": 29,
+   "geometries": 2,
+   "programs": 5,
+   "calls": 33,
+   "contextLost": false,
+   "rt": {
+    "w": 960,
+    "h": 544
+   }
+  },
+  "cards": {
+   "cacheSize": 40,
+   "live": 11
+  },
+  "heapMB": 9.1
+ },
+ "afterPhaseChurn": {
+  "scene": {
+   "textures": 75,
+   "geometries": 2,
+   "programs": 5,
+   "calls": 33,
+   "contextLost": false,
+   "rt": {
+    "w": 960,
+    "h": 544
+   }
+  },
+  "cards": {
+   "cacheSize": 40,
+   "live": 11
+  },
+  "heapMB": 8.9
+ },
+ "errors": []
+}

@@ -2,10 +2,11 @@
 // left, next tracks receding to the right, morphing on next/prev. Artwork
 // stands on the water with reflection; right-aligned title block; channel
 // dot grid; captions.
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { tokens } from "../../../../contracts/design-tokens/tokens";
 import type { LibraryRecord } from "../engine/types";
 import { entryHues, entryName, membershipDots, type CarouselEntry } from "./channels";
+import { npCards, type CardTarget } from "./cards3d";
 
 interface Props {
   queue: LibraryRecord[];
@@ -100,6 +101,38 @@ function slotForFrac(k: number, pending: boolean, slots: Slot[], aspect: number)
   };
 }
 
+/** Card plane geometry for a slot: the waterline floor (bottom edge from
+ * the waterline up as cards recede) and the 3D yaw. Shared by the DOM
+ * renderer (CSS custom properties) and the Three.js target feed, so both
+ * paths stay mathematically identical (single source of truth). */
+function cardGeom(slot: Slot, fk: number, staged: boolean): { centerY: number; tilt: number } {
+  const np = tokens.layout.np;
+  const s = slot.scale;
+  // Perspective floor: bottom edge from the waterline up as cards recede
+  // (clamped scale -> far bottoms stay aligned along the water; the
+  // gentle decay below minScale serrates the TOP edges - PSP, product
+  // owner correction 2026-11-27). At scale 1 this reproduces the token
+  // centerY exactly.
+  const bottomNear = np.centerY + np.size / 2;
+  const bottom = tokens.layout.waterlineY + (bottomNear - tokens.layout.waterlineY) * Math.pow(s, np.floorExp);
+  // 3D yaw: the current slot (fk<=0) keeps only a gentle mirrored tilt
+  // (tiltFront fraction of tiltDeg); the receding stack ramps from that
+  // to the full -tiltDeg at slot np.tiltRamp and beyond (right edges
+  // toward the viewer - direction approved in f729f7e; product-owner
+  // note 2026-11-27: "tail angle right, top/intermediate too angled").
+  // The pre-selected (staged) candidate keeps the stack-side angle of
+  // slot 1 until confirmed - it must not flash the mirrored front tilt
+  // while still staged, and the smaller angle keeps it near-square
+  // (projected width = width·cos(yaw); product-owner note 2026-11-27:
+  // "the pre-selected is too angled in opposite", "looks a rectangle").
+  const tilt = staged
+    ? -np.tiltDeg / np.tiltRamp
+    : fk <= 0
+      ? np.tiltDeg * np.tiltFront
+      : -np.tiltDeg * Math.min(1, fk / np.tiltRamp);
+  return { centerY: bottom - (np.size * s) / 2, tilt };
+}
+
 /** Shared document timeline: every marquee animation is pinned to it so
  * title, artist line and their water reflection scroll in lockstep. */
 let marqueeTimeline: DocumentTimeline | null = null;
@@ -174,6 +207,11 @@ export function NowPlaying({ queue, pos, pending, entry, playing, phase, onCardC
   const title = current?.title ?? current?.name.replace(/\.[^.]+$/, "") ?? "";
   const second = [current?.artist, current?.album].filter(Boolean).join(" / ");
 
+  // Three.js card renderer active? False when WebGL init failed or the
+  // `?domcards=1` rollback flag is set — then the DOM cards below stay
+  // visible and clickable (fallback path, §10).
+  const active3d = useSyncExternalStore(npCards.subscribe, npCards.getSnapshot);
+
   const np = tokens.layout.np;
   const aspect = useAspect();
   const slots = slotChain(aspect);
@@ -181,32 +219,61 @@ export function NowPlaying({ queue, pos, pending, entry, playing, phase, onCardC
   // edge.
   const offsets = [-1, ...slots.map((_, k) => k)];
 
+  // One pass computes each card's slot geometry; the same values drive the
+  // DOM element (CSS custom properties) and the Three.js target feed.
+  const cards = offsets
+    .map((k) => {
+      const idx = pos + k;
+      if (idx < 0 || idx >= n) return null; // non-cyclic: clamp at the ends
+      const fk = k - dragFrac; // fractional slot (drag/morph position)
+      const slot = slotForFrac(fk, pending ?? false, slots, aspect);
+      if (!slot) return null;
+      const rec = queue[idx]!;
+      const staged = k === 0 && pending === true;
+      const geom = cardGeom(slot, fk, staged);
+      return { k, idx, rec, slot, fk, staged, geom, z: 10 - Math.abs(k) };
+    })
+    .filter((c): c is NonNullable<typeof c> => c !== null);
+
+  useEffect(() => {
+    if (!active3d) return;
+    const targets: CardTarget[] = cards.map((c) => ({
+      id: c.rec.id,
+      queueIdx: c.idx,
+      k: c.k,
+      x: c.slot.centerX,
+      y: c.geom.centerY,
+      scale: c.slot.scale,
+      opacity: c.slot.opacity,
+      tiltDeg: c.geom.tilt,
+      record: c.rec,
+      entry,
+    }));
+    npCards.setTargets(targets, dragging, performance.now());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  });
+  useEffect(() => {
+    if (active3d) npCards.setPhase(phase, performance.now());
+  }, [phase, active3d]);
+  useEffect(() => () => npCards.clear(), [active3d]);
+
   return (
     <div className={`nowplaying ${phase ?? ""} ${dragging ? "dragging" : ""}`}>
       {n > 0 &&
-        offsets.map((k) => {
-          const idx = pos + k;
-          if (idx < 0 || idx >= n) return null; // non-cyclic: clamp at the ends
-          const fk = k - dragFrac; // fractional slot (drag/morph position)
-          const slot = slotForFrac(k - dragFrac, pending ?? false, slots, aspect);
-          if (!slot) return null;
-          const rec = queue[idx]!;
-          return (
-            <TrackCard
-              key={rec.id}
-              record={rec}
-              entry={entry}
-              slot={slot}
-              fk={fk}
-              staged={k === 0 && pending === true}
-              size={np.size}
-              centerY={np.centerY}
-              z={10 - Math.abs(k)}
-              queueIdx={idx}
-              onClick={onCardClick}
-            />
-          );
-        })}
+        cards.map((c) => (
+          <TrackCard
+            key={c.rec.id}
+            record={c.rec}
+            entry={entry}
+            slot={c.slot}
+            size={np.size}
+            z={c.z}
+            queueIdx={c.idx}
+            onClick={onCardClick}
+            proxy={active3d}
+            geom={c.geom}
+          />
+        ))}
 
       {/* keyed by track so the title/artist crossfade replays on change */}
       <div className="np-text" key={current?.id ?? "none"}>
@@ -250,30 +317,27 @@ function TrackCard({
   record,
   entry,
   slot,
-  fk,
-  staged,
   size,
-  centerY,
   z,
   queueIdx,
   onClick,
+  proxy,
+  geom,
 }: {
   record: LibraryRecord;
   entry: CarouselEntry;
   slot: Slot;
-  /** Fractional slot offset (k − dragFrac): drives the 3D yaw blend. */
-  fk: number;
-  /** True for the pre-selected (pending) candidate staged at slot 0: it
-   * keeps the stack-side yaw until confirmed, so it doesn't flash the
-   * mirrored front tilt while still staged (product-owner note
-   * 2026-11-27: "the pre-selected is too angled in opposite"). */
-  staged: boolean;
   size: number;
-  centerY: number;
   z: number;
   /** Position in the queue, reported on click (UI_SPEC §9 mouse input). */
   queueIdx: number;
   onClick?: (queueIndex: number) => void;
+  /** Three.js renders the visible card: this element becomes an invisible
+   * proxy (reflection bridge + automation anchor), driven by the card
+   * renderer's tween loop instead of CSS transitions (§7). */
+  proxy: boolean;
+  /** Slot geometry from cardGeom (shared with the Three.js target feed). */
+  geom: { centerY: number; tilt: number };
 }) {
   const [artUrl, setArtUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -286,31 +350,16 @@ function TrackCard({
     return () => URL.revokeObjectURL(url);
   }, [record.id, record.artwork]);
 
-  // Perspective floor: bottom edge from the waterline up as cards recede
-  // (clamped scale -> far bottoms stay aligned along the water; the
-  // gentle decay below minScale serrates the TOP edges - PSP, product
-  // owner correction 2026-11-27). At scale 1 this reproduces the token
-  // centerY exactly.
-  const np = tokens.layout.np;
-  const s = slot.scale;
-  const bottomNear = centerY + size / 2;
-  const bottom = tokens.layout.waterlineY + (bottomNear - tokens.layout.waterlineY) * Math.pow(s, np.floorExp);
-  const cardCenterY = bottom - (size * s) / 2;
-  // 3D yaw: the current slot (fk<=0) keeps only a gentle mirrored tilt
-  // (tiltFront fraction of tiltDeg); the receding stack ramps from that
-  // to the full -tiltDeg at slot np.tiltRamp and beyond (right edges
-  // toward the viewer - direction approved in f729f7e; product-owner
-  // note 2026-11-27: tail angle right, top/intermediate too angled).
-  // The pre-selected (staged) candidate keeps the stack-side angle of
-  // slot 1 until confirmed - it must not flash the mirrored front tilt
-  // while still staged, and the smaller angle keeps it near-square
-  // (projected width = width·cos(yaw); product-owner note 2026-11-27:
-  // "the pre-selected is too angled in opposite", "looks a rectangle").
-  const tilt = staged
-    ? -np.tiltDeg / np.tiltRamp
-    : fk <= 0
-      ? np.tiltDeg * np.tiltFront
-      : -np.tiltDeg * Math.min(1, fk / np.tiltRamp);
+  const elRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!proxy) return;
+    npCards.setProxyFor(record.id, elRef.current);
+    return () => npCards.setProxyFor(record.id, null);
+  }, [proxy, record.id]);
+
+  // Perspective floor + yaw now live in cardGeom (shared with the Three.js
+  // target feed so both renderers stay identical).
+  const { centerY: cardCenterY, tilt } = geom;
   // The transform lives in styles.css, built from the registered custom
   // properties set below. The X compensation against yaw foreshortening
   // (rotateY projects the card at width·cos(yaw), so covers read as
@@ -325,9 +374,10 @@ function TrackCard({
 
   return (
     <div
-      className="np-track"
+      ref={elRef}
+      className={`np-track${proxy ? " np-proxy" : ""}`}
       data-np-idx={queueIdx}
-      onClick={onClick ? () => onClick(queueIdx) : undefined}
+      onClick={onClick && !proxy ? () => onClick(queueIdx) : undefined}
       style={
         {
           width: `${size * 100}dvh`,

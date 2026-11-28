@@ -39,3 +39,7 @@ references-local/
 
 # Real music dropped in for manual testing stays local (copyrighted; not a fixture)
 fixtures/formats/*[0-9]*.mp3
+
+# Baseline screenshot artifacts (regenerable: node baseline/capture.mjs +
+# the probe-*.mjs scripts; reports + JSON/geometry data ARE committed)
+baseline/**/*.png

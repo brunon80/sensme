@@ -1,0 +1,8 @@
+  ✓ discreet corner progress: "Updating track metadata… 0/2"
+  ✓ Esc/✕ does not cancel metadata lookup
+  ✓ untagged track enriched: title/artist/album/label/catalog/year/artwork + provenance
+  ✓ transient 523 retried with backoff
+  ✓ existing tags never overwritten
+  ✓ enrichment persisted across reload
+  ✓ enriched artwork renders in now-playing
+METADATA GATE OK

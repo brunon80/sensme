@@ -19,6 +19,7 @@ import { carouselGrid, entryHues, entryTracks, shuffledQueue, todForHour, type C
 import { captionsFor, detectPlatform, type ActionId } from "./ui/controls";
 import { useMouseDrag, useWheelSteps } from "./ui/mouse";
 import { NowPlaying, slotChain } from "./ui/NowPlaying";
+import { npCards } from "./ui/cards3d";
 import { Options, type Settings } from "./ui/Options";
 import { RotateHint } from "./ui/RotateHint";
 import { Scene } from "./ui/Scene";
@@ -648,6 +649,26 @@ export default function App() {
     if (idx === (pending ?? queuePos)) runAction("play");
     else setPending(idx);
   }
+  // Raycast path (Phase 2 §8): with the Three.js card renderer active the
+  // DOM proxies are pointer-transparent, so card clicks resolve by
+  // raycasting the click point onto the card planes. Drag trailing clicks
+  // are already swallowed by useMouseDrag (capture phase), and touch taps
+  // synthesize a click exactly as the DOM cards did — semantics preserved.
+  const npClickRef = useRef(onNpCardClick);
+  npClickRef.current = onNpCardClick;
+  useEffect(() => {
+    const onClick = (e: MouseEvent) => {
+      if (!npCards.getSnapshot()) return; // DOM renderer keeps its own onClick
+      // Interactive DOM elements (caption chips etc.) own their clicks;
+      // same exclusion the drag/touch paths use.
+      if ((e.target as HTMLElement | null)?.closest("button, a, input, select, textarea, [data-no-gesture]"))
+        return;
+      const idx = npCards.hitTest(e.clientX, e.clientY);
+      if (idx !== null) npClickRef.current(idx);
+    };
+    window.addEventListener("click", onClick);
+    return () => window.removeEventListener("click", onClick);
+  }, []);
 
   async function toggleFavourite(rec: LibraryRecord, fav: boolean) {
     await updateRecord({ ...rec, favourite: fav });

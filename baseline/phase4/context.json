@@ -1,0 +1,78 @@
+{
+ "before": {
+  "pixels": [
+   [
+    160,
+    137,
+    243
+   ],
+   [
+    106,
+    87,
+    64
+   ],
+   [
+    235,
+    235,
+    235
+   ]
+  ],
+  "scene": {
+   "textures": 4,
+   "geometries": 2,
+   "programs": 5,
+   "calls": 12,
+   "contextLost": false,
+   "rt": {
+    "w": 1280,
+    "h": 720
+   }
+  }
+ },
+ "duringLost": {
+  "pixels": [
+   [
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0
+   ]
+  ],
+  "sceneFlag": true
+ },
+ "afterRestore": {
+  "pixels": [
+   [
+    160,
+    137,
+    243
+   ],
+   [
+    161,
+    149,
+    137
+   ],
+   [
+    229,
+    217,
+    198
+   ]
+  ],
+  "sceneFlag": false,
+  "rt": {
+   "w": 1280,
+   "h": 720
+  },
+  "cards": 3
+ },
+ "errors": []
+}

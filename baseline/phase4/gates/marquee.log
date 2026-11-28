@@ -1,0 +1,4 @@
+  ✓ long title scrolls (overflow 1929px, distance 1937, reflection synced)
+  ✓ text position advances over time
+  ✓ short title stays static
+MARQUEE GATE OK
