@@ -32,6 +32,11 @@ struct AnalysisResult {
     /// Static playback gain for the Dynamic Normalizer (ADR-018).
     #[serde(default)]
     normalizer_gain: Option<f32>,
+    /// Recoverable decode-error accounting (M-6): `skippedPackets > 0` means
+    /// the analysis used incomplete audio and the result is **degraded**, not
+    /// a clean success. Fatal decode failures never reach this bundle — they
+    /// reject the call.
+    decode_report: moodwave_audio::DecodeReport,
 }
 
 /// Feature-vector layout version for PSP-engine outputs (Phase 16 layout).
@@ -53,11 +58,13 @@ const PSP_FEATURE_VECTOR_VERSION: u32 = 2;
 ///
 /// # Errors
 /// JS `Error` when the bytes contain no decodable audio, or the PCM rate or
-/// channel count is outside the native engine's supported set.
+/// channel count is outside the native engine's supported set. Recoverable
+/// per-packet corruption does not reject the call: it is reported through
+/// `decodeReport` (M-6), and the classification is then degraded.
 #[wasm_bindgen]
 pub fn psp_analyze_and_classify(label: &str, bytes: &[u8]) -> Result<JsValue, JsError> {
     let inner = std::panic::catch_unwind(|| {
-        let pcm = moodwave_audio::load_pcm_bytes(label, bytes)
+        let (pcm, decode_report) = moodwave_audio::load_pcm_bytes_with_report(label, bytes)
             .map_err(|e| JsError::new(&format!("{e}")))?;
         let out =
             moodwave_psp_orig::analyze_pcm(&pcm).map_err(|e| JsError::new(&format!("{e}")))?;
@@ -71,6 +78,7 @@ pub fn psp_analyze_and_classify(label: &str, bytes: &[u8]) -> Result<JsValue, Js
             classification: psp_classification(&out),
             loudness: Some(loud),
             normalizer_gain: Some(moodwave_audio::loudness::normalizer_gain(&loud)),
+            decode_report,
         };
         serde_wasm_bindgen::to_value(&result).map_err(|e| JsError::new(&e.to_string()))
     });

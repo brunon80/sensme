@@ -47,6 +47,9 @@ export interface LibraryRecord {
   loudness: Loudness | null;
   /** Static playback gain from the versioned Rust mapping (ADR-018). */
   normalizerGain: number | null;
+  /** Decode-stage accounting (Phase 17D, M-6); absent/null on records
+   * analyzed before degradation reporting existed. */
+  decodeReport?: DecodeReport | null;
   /** Record label from metadata enrichment (ADR-019); null when unknown. */
   label?: string | null;
   /** Release catalog number alongside the label (ADR-019). */
@@ -63,12 +66,28 @@ export interface Loudness {
   rms: number;
 }
 
+/** Recoverable decode-error accounting from the Rust decode stage
+ * (Phase 17D, M-6). `skippedPackets > 0` means the analysis used incomplete
+ * audio: the classification is **degraded**, not a clean success. Fatal
+ * decode failures never produce a record at all. */
+export interface DecodeReport {
+  decodedPackets: number;
+  skippedPackets: number;
+}
+
+/** True when a stored/returned analysis used incomplete audio (M-6).
+ * Records analyzed before M-6 have no report and are treated as clean. */
+export function isDegradedAnalysis(r: { decodeReport?: DecodeReport | null }): boolean {
+  return (r.decodeReport?.skippedPackets ?? 0) > 0;
+}
+
 /** What the analysis worker returns per track. */
 export interface AnalysisResult {
   featureVector: FeatureVector;
   classification: Classification;
   loudness?: Loudness | null;
   normalizerGain?: number | null;
+  decodeReport?: DecodeReport | null;
 }
 
 /** Channels a track belongs to (score ≥ 0.5 — same threshold as the bench

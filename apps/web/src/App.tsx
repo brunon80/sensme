@@ -40,6 +40,8 @@ interface UpdateState {
   total: number;
   errors: number;
   skipped: number;
+  /** Tracks analyzed from partially corrupt audio (Phase 17D, M-6). */
+  degraded: number;
   /** Which operation is running: drives the status wording. */
   kind: "scan" | "rebuild" | "metadata";
 }
@@ -62,7 +64,7 @@ export default function App() {
   // Two-step track selection (now-playing): L/R stages a candidate at a
   // smaller scale in the big slot; START/◯ confirms (scales up + plays).
   const [pending, setPending] = useState<number | null>(null);
-  const [update, setUpdate] = useState<UpdateState>({ active: false, done: 0, total: 0, errors: 0, skipped: 0, kind: "scan" });
+  const [update, setUpdate] = useState<UpdateState>({ active: false, done: 0, total: 0, errors: 0, skipped: 0, degraded: 0, kind: "scan" });
   // Settings persist across sessions (the original stores them in
   // property.xml; we use localStorage). Defaults match the PSP's
   // MenuParam*_DefaultCheck (all ON).
@@ -167,11 +169,11 @@ export default function App() {
       const stored = await getEngineFingerprint();
       if (stored !== fp) {
         if (recs.length > 0) {
-          setUpdate({ active: true, done: 0, total: recs.length, errors: 0, skipped: 0, kind: "rebuild" });
+          setUpdate({ active: true, done: 0, total: recs.length, errors: 0, skipped: 0, degraded: 0, kind: "rebuild" });
           cancelImportRef.current = false;
           const res = await rebuildLibrary(
             recs,
-            (p) => setUpdate({ active: true, done: p.done, total: p.total, errors: p.errors, skipped: 0, kind: "rebuild" }),
+            (p) => setUpdate({ active: true, done: p.done, total: p.total, errors: p.errors, skipped: 0, degraded: p.degraded, kind: "rebuild" }),
             () => cancelImportRef.current,
           );
           setUpdate((u) => ({ ...u, active: false }));
@@ -341,12 +343,12 @@ export default function App() {
     // Rescan semantics: files already in the library (same path + size +
     // mtime) are skipped, so re-importing only adds new/changed tracks.
     const seen = new Set(records.map((r) => `${r.path}|${r.sizeBytes}|${r.modifiedEpoch}`));
-    setUpdate({ active: true, done: 0, total: files.length, errors: 0, skipped: 0, kind: "scan" });
+    setUpdate({ active: true, done: 0, total: files.length, errors: 0, skipped: 0, degraded: 0, kind: "scan" });
     cancelImportRef.current = false;
     await importFiles(
       files,
       (p: ImportProgress) =>
-        setUpdate({ active: true, done: p.done, total: p.total, errors: p.errors, skipped: p.skipped, kind: "scan" }),
+        setUpdate({ active: true, done: p.done, total: p.total, errors: p.errors, skipped: p.skipped, degraded: p.degraded, kind: "scan" }),
       () => cancelImportRef.current,
       (path, sizeBytes, modifiedEpoch) => seen.has(`${path}|${sizeBytes}|${modifiedEpoch}`),
     );
@@ -365,11 +367,11 @@ export default function App() {
     if (recs.length === 0) return;
     // Clear every stored analysis/classification and recreate them from the
     // stored audio bytes with the faithful PSP engine.
-    setUpdate({ active: true, done: 0, total: recs.length, errors: 0, skipped: 0, kind: "rebuild" });
+    setUpdate({ active: true, done: 0, total: recs.length, errors: 0, skipped: 0, degraded: 0, kind: "rebuild" });
     cancelImportRef.current = false;
     const res = await rebuildLibrary(
       recs,
-      (p) => setUpdate({ active: true, done: p.done, total: p.total, errors: p.errors, skipped: 0, kind: "rebuild" }),
+      (p) => setUpdate({ active: true, done: p.done, total: p.total, errors: p.errors, skipped: 0, degraded: p.degraded, kind: "rebuild" }),
       () => cancelImportRef.current,
     );
     setUpdate((u) => ({ ...u, active: false }));
@@ -395,11 +397,11 @@ export default function App() {
     if (update.active) return;
     const recs = await allRecords();
     if (recs.length === 0) return;
-    setUpdate({ active: true, done: 0, total: recs.length, errors: 0, skipped: 0, kind: "metadata" });
+    setUpdate({ active: true, done: 0, total: recs.length, errors: 0, skipped: 0, degraded: 0, kind: "metadata" });
     cancelImportRef.current = false;
     await enrichMissing(
       recs,
-      (p) => setUpdate({ active: true, done: p.done, total: p.total, errors: p.errors, skipped: p.skipped, kind: "metadata" }),
+      (p) => setUpdate({ active: true, done: p.done, total: p.total, errors: p.errors, skipped: p.skipped, degraded: 0, kind: "metadata" }),
       () => cancelImportRef.current,
     );
     setUpdate((u) => ({ ...u, active: false }));
@@ -808,6 +810,12 @@ export default function App() {
             {update.errors > 0 && (
               <div className="update-card-errors">({update.errors} failed)</div>
             )}
+            {update.degraded > 0 && (
+              // M-6: corrupt-packet disclosure in the existing status
+              // convention — these tracks were imported but analyzed from
+              // incomplete audio.
+              <div className="update-card-errors">({update.degraded} decoded with errors)</div>
+            )}
             <div className="update-card-cancel">✕ Cancel</div>
           </div>
         </>
@@ -823,6 +831,7 @@ export default function App() {
                 : `Updating channels… ${update.done}/${update.total}`}
             {update.skipped > 0 ? ` (${update.skipped} already in library)` : ""}
             {update.errors > 0 ? ` (${update.errors} failed)` : ""}
+            {update.degraded > 0 ? ` (${update.degraded} decoded with errors)` : ""}
           </div>
         </>
       ) : null}

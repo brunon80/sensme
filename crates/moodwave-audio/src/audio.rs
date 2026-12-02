@@ -36,10 +36,45 @@ pub enum AudioError {
     Empty(String),
 }
 
+/// Accounting for recoverable decode errors (Phase 17D, M-6). A decode that
+/// completes with `skipped_packets > 0` analyzed **incomplete audio** and must
+/// be reported as degraded, not as a clean success.
+///
+/// Counting rule (deterministic for the same input + symphonia version):
+/// only packets the decoder itself rejected with a per-packet `DecodeError`
+/// are counted — that is the only layer that sees those packets, so no
+/// double-counting is possible. Limitation: symphonia's format readers may
+/// internally resync past corrupt frames before the decoder sees them; such
+/// corruption is *not* observable and therefore not counted (see
+/// `docs/integration/PHASE17D_WP3_M6_REPORT.md`). Clean stream end,
+/// `ResetRequired`, and file truncation are normal termination, not
+/// corruption, and are never counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecodeReport {
+    /// Packets decoded successfully and included in the PCM.
+    pub decoded_packets: u64,
+    /// Packets skipped because the decoder reported a recoverable per-packet
+    /// decode error (corrupt audio data). Zero for clean files.
+    pub skipped_packets: u64,
+}
+
+impl DecodeReport {
+    /// True when any packet was skipped: the analysis used incomplete audio.
+    pub fn degraded(&self) -> bool {
+        self.skipped_packets > 0
+    }
+}
+
 /// Decode `path` to interleaved i16 PCM at the **original** decoded rate and
 /// channel count — the frozen engine's input contract (D-3). No downmix, no
 /// resample, no normalization.
 pub fn load_pcm(path: &str) -> Result<Pcm, AudioError> {
+    load_pcm_with_report(path).map(|(pcm, _)| pcm)
+}
+
+/// Decode `path`, also returning the recoverable-error accounting (M-6).
+pub fn load_pcm_with_report(path: &str) -> Result<(Pcm, DecodeReport), AudioError> {
     let file = File::open(path).map_err(|source| AudioError::Io {
         path: path.to_string(),
         source,
@@ -58,6 +93,16 @@ pub fn load_pcm(path: &str) -> Result<Pcm, AudioError> {
 /// and error messages) to interleaved i16 PCM at the original rate/channels.
 /// This is the analysis entry point for the frozen PSP engine (web/wasm).
 pub fn load_pcm_bytes(label: &str, bytes: &[u8]) -> Result<Pcm, AudioError> {
+    load_pcm_bytes_with_report(label, bytes).map(|(pcm, _)| pcm)
+}
+
+/// Decode in-memory bytes, also returning the recoverable-error accounting
+/// (M-6). The wasm analysis path uses this entry so degraded results are
+/// reported instead of silently classified.
+pub fn load_pcm_bytes_with_report(
+    label: &str,
+    bytes: &[u8],
+) -> Result<(Pcm, DecodeReport), AudioError> {
     let mut hint = symphonia::core::formats::probe::Hint::new();
     if let Some(ext) = std::path::Path::new(label)
         .extension()
@@ -72,20 +117,21 @@ fn decode_pcm_reader<R>(
     label: &str,
     reader: R,
     hint: &symphonia::core::formats::probe::Hint,
-) -> Result<Pcm, AudioError>
+) -> Result<(Pcm, DecodeReport), AudioError>
 where
     R: symphonia::core::io::MediaSource + 'static,
 {
-    let (rate, interleaved, channels) = decode_interleaved_f32(label, reader, hint)?;
+    let (rate, interleaved, channels, report) = decode_interleaved_f32(label, reader, hint)?;
     if interleaved.is_empty() {
         return Err(AudioError::Empty(label.to_string()));
     }
     let samples: Vec<i16> = interleaved.iter().map(|&f| f32_to_i16(f)).collect();
-    Ok(Pcm {
+    let pcm = Pcm {
         sample_rate: rate as u32,
         channels: channels as u16,
         samples,
-    })
+    };
+    Ok((pcm, report))
 }
 
 /// Pinned f32 (−1..=1) → i16 conversion (D-12). Deterministic on every platform.
@@ -112,7 +158,7 @@ fn decode_interleaved_f32<R>(
     path: &str,
     reader: R,
     hint: &symphonia::core::formats::probe::Hint,
-) -> Result<(usize, Vec<f32>, usize), AudioError>
+) -> Result<(usize, Vec<f32>, usize, DecodeReport), AudioError>
 where
     R: symphonia::core::io::MediaSource + 'static,
 {
@@ -148,6 +194,10 @@ where
 
     let mut out: Vec<f32> = Vec::new();
     let mut channels = 0usize;
+    let mut report = DecodeReport {
+        decoded_packets: 0,
+        skipped_packets: 0,
+    };
     let rate = audio_params.sample_rate.map(|r| r as usize).unwrap_or(0);
 
     loop {
@@ -164,6 +214,7 @@ where
         }
         match decoder.decode(&packet) {
             Ok(decoded) => {
+                report.decoded_packets += 1;
                 if channels == 0 {
                     channels = decoded.num_planes();
                 }
@@ -171,7 +222,10 @@ where
                 decoded.copy_to_vec_interleaved(&mut buf);
                 out.extend_from_slice(&buf);
             }
-            Err(Error::DecodeError(_)) => continue,
+            // Recoverable per-packet corruption: skip, but count it (M-6) —
+            // this is the only layer that sees the packet, so the count
+            // cannot double-count. The skip must never be silent.
+            Err(Error::DecodeError(_)) => report.skipped_packets += 1,
             Err(err) => {
                 return Err(AudioError::Decode(format!("{path}: {err}")));
             }
@@ -184,7 +238,7 @@ where
     if rate == 0 {
         return Err(AudioError::Decode(format!("{path}: unknown sample rate")));
     }
-    Ok((rate, out, channels))
+    Ok((rate, out, channels, report))
 }
 
 #[cfg(test)]

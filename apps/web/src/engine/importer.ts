@@ -4,7 +4,7 @@
 import { parseBlob } from "music-metadata";
 import { engine } from "./engine";
 import { getAudioBytes, putRecord, updateRecord } from "./library";
-import type { LibraryRecord } from "./types";
+import { isDegradedAnalysis, type LibraryRecord } from "./types";
 
 const AUDIO_EXT = ["mp3", "flac", "ogg", "oga", "m4a", "mp4", "wav", "aac"];
 
@@ -61,6 +61,9 @@ export interface ImportProgress {
   errors: number;
   /** Files already in the library (unchanged) — skipped, not re-analyzed. */
   skipped: number;
+  /** Tracks analyzed with recoverable decode corruption (M-6): the
+   * classification used incomplete audio. Imported, but disclosed. */
+  degraded: number;
 }
 
 /** Analyze + persist every file. Returns the number imported.
@@ -77,19 +80,20 @@ export async function importFiles(
   let done = 0;
   let errors = 0;
   let skipped = 0;
+  let degraded = 0;
   for (const { file, path } of picked) {
     if (shouldCancel?.()) break;
     const modifiedEpoch = Math.round(file.lastModified / 1000);
     if (isDuplicate?.(path || file.name, file.size, modifiedEpoch)) {
       skipped += 1;
       done += 1;
-      onProgress({ done, total: picked.length, current: file.name, errors, skipped });
+      onProgress({ done, total: picked.length, current: file.name, errors, skipped, degraded });
       continue;
     }
-    onProgress({ done, total: picked.length, current: file.name, errors, skipped });
+    onProgress({ done, total: picked.length, current: file.name, errors, skipped, degraded });
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const { featureVector, classification, loudness, normalizerGain } =
+      const { featureVector, classification, loudness, normalizerGain, decodeReport } =
         await engine.analyze(file.name, bytes);
       let title: string | null = null;
       let artist: string | null = null;
@@ -125,14 +129,18 @@ export async function importFiles(
         classification,
         loudness: loudness ?? null,
         normalizerGain: normalizerGain ?? null,
+        // M-6: the decode report is stored with the record in the same put,
+        // so classification and decode status can never disagree.
+        decodeReport: decodeReport ?? null,
       };
+      if (isDegradedAnalysis(rec)) degraded += 1;
       await putRecord(rec, bytes);
     } catch (err) {
       errors += 1; // surfaced in the status line (UI_SPEC §4 deviation)
       console.error(`import failed: ${file.name}`, err);
     }
     done += 1;
-    onProgress({ done, total: picked.length, current: file.name, errors, skipped });
+    onProgress({ done, total: picked.length, current: file.name, errors, skipped, degraded });
     // Yield to the event loop so the PSP UI keeps animating.
     await new Promise((r) => setTimeout(r, 0));
   }
@@ -144,17 +152,22 @@ export interface RebuildProgress {
   total: number;
   current: string;
   errors: number;
+  /** Re-analyzed tracks with recoverable decode corruption (M-6). */
+  degraded: number;
 }
 
 /** Outcome of a rebuild pass (Phase 17A, H-1). `done` is true only when every
  * record was processed and persisted without cancellation — callers must treat
  * `!done || errors > 0` as "library not fully migrated" and must NOT record
  * the engine fingerprint for such a pass (the stale fingerprint makes the next
- * boot retry; reprocessing is idempotent). */
+ * boot retry; reprocessing is idempotent). `degraded` counts tracks whose
+ * decode skipped corrupt packets (M-6): a property of the stored audio, not a
+ * migration failure — it does NOT invalidate the fingerprint. */
 export interface RebuildResult {
   done: boolean;
   errors: number;
   cancelled: boolean;
+  degraded: number;
 }
 
 /** Clear every stored analysis + classification and recreate them from the
@@ -169,32 +182,36 @@ export async function rebuildLibrary(
   let done = 0;
   let errors = 0;
   let cancelled = false;
+  let degraded = 0;
   for (const rec of records) {
     if (shouldCancel?.()) {
       cancelled = true;
       break;
     }
-    onProgress({ done, total: records.length, current: rec.name, errors });
+    onProgress({ done, total: records.length, current: rec.name, errors, degraded });
     try {
       const bytes = await getAudioBytes(rec.id);
       if (!bytes) throw new Error("audio bytes missing");
-      const { featureVector, classification, loudness, normalizerGain } =
+      const { featureVector, classification, loudness, normalizerGain, decodeReport } =
         await engine.analyze(rec.name, bytes);
-      await updateRecord({
+      const next: LibraryRecord = {
         ...rec,
         featureVector,
         classification,
         loudness: loudness ?? null,
         normalizerGain: normalizerGain ?? null,
-      });
+        decodeReport: decodeReport ?? null,
+      };
+      if (isDegradedAnalysis(next)) degraded += 1;
+      await updateRecord(next);
     } catch (err) {
       errors += 1;
       console.error(`rebuild failed: ${rec.name}`, err);
     }
     done += 1;
-    onProgress({ done, total: records.length, current: rec.name, errors });
+    onProgress({ done, total: records.length, current: rec.name, errors, degraded });
     // Yield to the event loop so the PSP UI keeps animating.
     await new Promise((r) => setTimeout(r, 0));
   }
-  return { done: !cancelled && done === records.length, errors, cancelled };
+  return { done: !cancelled && done === records.length, errors, cancelled, degraded };
 }
