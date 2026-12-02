@@ -440,4 +440,151 @@ mod tests {
         }
         assert_eq!(s, expect);
     }
+
+    // --- sample-rate parity matrix (Phase 17C, M-4) ------------------------
+    //
+    // Differential parity between the adapter's execution paths at every
+    // rate the frozen contract supports (`native_rate_index`). No expected
+    // masks are hardcoded: whole vs streamed vs the frozen `analyze_native`
+    // are compared against each other on identical PCM. Per-rate engine
+    // correctness against native captures lives in the frozen repo corpus;
+    // these tests pin that the adapter drives it identically on every path.
+
+    const SUPPORTED_RATES: [u32; 4] = [22_050, 32_000, 44_100, 48_000];
+
+    fn sine_mono(rate: u32, seconds: usize) -> Pcm {
+        let n = (rate as usize) * seconds;
+        let samples = (0..n)
+            .map(|i| {
+                (8000.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / rate as f64).sin())
+                    as i16
+            })
+            .collect();
+        Pcm {
+            sample_rate: rate,
+            channels: 1,
+            samples,
+        }
+    }
+
+    /// Compare every contract-visible value of two outcomes (the API surface
+    /// `PspOutcome` exposes; engine internals are not part of the contract).
+    fn assert_outcome_eq(a: &PspOutcome, b: &PspOutcome, ctx: &str) {
+        assert_eq!(a.mask, b.mask, "{ctx}: mask");
+        assert_eq!(a.engine_mask, b.engine_mask, "{ctx}: engine_mask");
+        assert_eq!(a.pairs, b.pairs, "{ctx}: pairs");
+        assert_eq!(a.runs, b.runs, "{ctx}: runs");
+        assert_eq!(a.chunks, b.chunks, "{ctx}: chunks");
+        assert_eq!(a.fed_chunks, b.fed_chunks, "{ctx}: fed_chunks");
+        assert_eq!(a.kind2, b.kind2, "{ctx}: kind2");
+        assert_eq!(a.kind3, b.kind3, "{ctx}: kind3");
+        assert_eq!(a.window_ms, b.window_ms, "{ctx}: window_ms");
+        assert_eq!(a.fallback_applied, b.fallback_applied, "{ctx}: fallback");
+    }
+
+    /// Drive a stream in fixed-size batches until done (batch sizes here are
+    /// chosen to straddle the 969-chunk cap and chunk boundaries).
+    fn stream_batched(pcm: &Pcm, batch: usize) -> PspOutcome {
+        let mut st = PspStream::new(pcm).unwrap();
+        while !st.is_done() {
+            st.push(batch);
+        }
+        st.finish()
+    }
+
+    #[test]
+    fn parity_short_stereo_all_rates_matches_analyze_native() {
+        // Below the window: the adapter feeds every full chunk, so whole and
+        // batched streaming must equal the frozen `analyze_native` exactly at
+        // every supported rate. 2 s fixtures leave a partial trailing chunk
+        // at every rate (no chunk period divides the frame count), pinning
+        // the tail-drop semantics across all four resampler paths.
+        for rate in SUPPORTED_RATES {
+            let pcm = sine_stereo(rate, 2);
+            let whole = analyze_pcm(&pcm).unwrap();
+            let streamed = stream_batched(&pcm, 7);
+            assert_outcome_eq(&whole, &streamed, &format!("{rate} short stereo"));
+            let want = sensme_orig::analyze_native(&pcm.samples, rate, 2);
+            assert_eq!(
+                whole.engine_mask, want,
+                "{rate} short stereo vs analyze_native"
+            );
+            assert!(
+                whole.fed_chunks < MAX_CHUNKS,
+                "{rate}: short clip hit the cap"
+            );
+        }
+    }
+
+    #[test]
+    fn parity_long_stereo_all_rates_straddle_window_cap() {
+        // 50 s at every supported rate produces more than 969 output chunks
+        // (verified per rate: 22050 → 1076, 32000 → 1076, 44100 → 1076,
+        // 48000 → 1076 full chunks), so the window cap must engage and
+        // whole-track and batched streaming must agree bit-for-bit across
+        // the cap boundary.
+        for rate in SUPPORTED_RATES {
+            let pcm = sine_stereo(rate, 50);
+            let whole = analyze_pcm(&pcm).unwrap();
+            assert_eq!(
+                whole.fed_chunks, MAX_CHUNKS,
+                "{rate} long stereo: cap not reached"
+            );
+            let streamed = stream_batched(&pcm, 13);
+            assert_outcome_eq(&whole, &streamed, &format!("{rate} long stereo"));
+        }
+    }
+
+    #[test]
+    fn parity_short_mono_all_rates_matches_analyze_native() {
+        // Mono (the other contract-supported channel count): differential
+        // parity only — this does NOT close GAP-6 (no native mono capture
+        // exists); it pins that all adapter paths agree on the mono chain.
+        for rate in SUPPORTED_RATES {
+            let pcm = sine_mono(rate, 2);
+            let whole = analyze_pcm(&pcm).unwrap();
+            let streamed = stream_batched(&pcm, 7);
+            assert_outcome_eq(&whole, &streamed, &format!("{rate} short mono"));
+            let want = sensme_orig::analyze_native(&pcm.samples, rate, 1);
+            assert_eq!(
+                whole.engine_mask, want,
+                "{rate} short mono vs analyze_native"
+            );
+            assert!(whole.mono_unverified, "{rate}: mono flag missing");
+            assert!(
+                whole.fed_chunks < MAX_CHUNKS,
+                "{rate}: short mono hit the cap"
+            );
+        }
+    }
+
+    #[test]
+    fn parity_long_mono_all_rates_straddle_window_cap() {
+        for rate in SUPPORTED_RATES {
+            let pcm = sine_mono(rate, 50);
+            let whole = analyze_pcm(&pcm).unwrap();
+            assert_eq!(
+                whole.fed_chunks, MAX_CHUNKS,
+                "{rate} long mono: cap not reached"
+            );
+            let streamed = stream_batched(&pcm, 13);
+            assert_outcome_eq(&whole, &streamed, &format!("{rate} long mono"));
+        }
+    }
+
+    #[test]
+    fn dropped_stream_leaves_no_state_affecting_later_analysis() {
+        // State isolation (M-4): all engine state is stream-local. Dropping a
+        // partially fed stream mid-feed must not perturb a subsequent
+        // analysis of the same PCM at any supported rate.
+        for rate in SUPPORTED_RATES {
+            let pcm = sine_stereo(rate, 3);
+            let mut st = PspStream::new(&pcm).unwrap();
+            st.push(5); // partial feed, then drop without finish()
+            drop(st);
+            let after = analyze_pcm(&pcm).unwrap();
+            let fresh = analyze_pcm(&pcm).unwrap();
+            assert_outcome_eq(&after, &fresh, &format!("{rate} after dropped stream"));
+        }
+    }
 }
