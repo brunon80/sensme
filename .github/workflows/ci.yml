@@ -30,13 +30,20 @@ jobs:
       - run: cargo test --manifest-path crates/sensme-orig/Cargo.toml
 
   aarch64:
-    name: "aarch64 (determinism gate: golden vectors ±1e-4)"
+    name: "aarch64 (decode + PCM-conversion determinism)"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: rustup target add aarch64-unknown-linux-gnu
       - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+      # Coverage: `moodwave-audio`'s suite (symphonia decode of every format
+      # fixture, bytes==file consistency, pinned f32→i16 vectors) executed on
+      # aarch64 under qemu-user — i.e. decode/float-path determinism across
+      # architectures. The frozen classifier is pure integer arithmetic
+      # (deterministic by construction). The legacy ±1e-4 golden-vector gate
+      # was removed with the v1 classifier (8cce13a); this label was
+      # corrected to match the commands below (Phase 17C, M-2).
       - run: |
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
           cargo test -p moodwave-audio --target aarch64-unknown-linux-gnu

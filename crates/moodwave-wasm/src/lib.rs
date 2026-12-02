@@ -5,7 +5,8 @@
 //! Every returned object follows the `contracts/generated/` ts-rs types.
 //!
 //! All functions are pure: same input bytes ⇒ same output vectors on every
-//! platform (golden-vector gate, AGENTS.md §2).
+//! platform (determinism discipline, AGENTS.md §2; cross-arch decode
+//! determinism is gated by the aarch64 CI job).
 
 use wasm_bindgen::prelude::*;
 
