@@ -16,6 +16,14 @@ const DB_VERSION = 2;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
+/** True once a database upgrade has been reported as blocked by another tab's
+ * connection (Phase 17A, M-3). Diagnostic state for the shell/tests. */
+let dbUpgradeBlocked = false;
+
+export function isDbUpgradeBlocked(): boolean {
+  return dbUpgradeBlocked;
+}
+
 export function openDb(): Promise<IDBDatabase> {
   if (!dbPromise) {
     dbPromise = new Promise((resolve, reject) => {
@@ -35,8 +43,27 @@ export function openDb(): Promise<IDBDatabase> {
           db.createObjectStore(META, { keyPath: "key" });
         }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        dbUpgradeBlocked = false;
+        resolve(req.result);
+      };
       req.onerror = () => reject(req.error);
+      // M-3: another tab holding an older-version connection blocks the v1→v2
+      // upgrade. Never leave boot silently waiting: report an actionable
+      // diagnostic once, then keep waiting — if the other tab closes, the
+      // upgrade proceeds and onsuccess/onerror resolve as usual. We never
+      // force-close another tab's connection from here. While the open is
+      // pending, every store operation (including the engine-fingerprint
+      // write) is queued behind it, so a blocked upgrade cannot record a
+      // migrated library.
+      req.onblocked = () => {
+        if (dbUpgradeBlocked) return; // no duplicate callbacks
+        dbUpgradeBlocked = true;
+        console.error(
+          "moodwave: database upgrade blocked by another open tab — " +
+            "close other Moodwave tabs (or the tab holding the old database) to continue",
+        );
+      };
     });
   }
   return dbPromise;

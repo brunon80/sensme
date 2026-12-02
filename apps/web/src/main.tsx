@@ -4,7 +4,7 @@ import App from "./App";
 import { engine } from "./engine/engine";
 import { importFiles, pickAudioFiles } from "./engine/importer";
 import { lastPositionState, mediaSessionSupported, type MediaControls } from "./engine/mediaSession";
-import { allRecords } from "./engine/library";
+import { allRecords, isDbUpgradeBlocked } from "./engine/library";
 import { player } from "./engine/player";
 import { npCards } from "./ui/cards3d";
 import "../../../contracts/design-tokens/tokens.css";
@@ -37,6 +37,9 @@ declare global {
       scene?: () => unknown;
       /** Scene-pipeline CPU time stats, ms/frame (Phase 4 probes). */
       perf?: () => { n: number; mean: number; p50: number; p95: number; max: number };
+      /** True while the IndexedDB upgrade is blocked by another tab's
+       * connection (Phase 17A, M-3). */
+      dbUpgradeBlocked?: () => boolean;
     };
   }
 }
@@ -46,6 +49,7 @@ window.__moodwave = {
   importFiles,
   allRecords,
   player,
+  dbUpgradeBlocked: isDbUpgradeBlocked,
   mediaSession: { supported: mediaSessionSupported, lastPositionState },
   cards3d: () => (npCards.getSnapshot() ? npCards.snapshot() : { mode: "dom", selected: null, cards: [] }),
 };

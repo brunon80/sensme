@@ -56,10 +56,10 @@ const PSP_FEATURE_VECTOR_VERSION: u32 = 2;
 #[wasm_bindgen]
 pub fn psp_analyze_and_classify(label: &str, bytes: &[u8]) -> Result<JsValue, JsError> {
     let inner = std::panic::catch_unwind(|| {
-        let pcm =
-            moodwave_audio::load_pcm_bytes(label, bytes).map_err(|e| JsError::new(&format!("{e}")))?;
-        let out = moodwave_psp_orig::analyze_pcm(&pcm)
+        let pcm = moodwave_audio::load_pcm_bytes(label, bytes)
             .map_err(|e| JsError::new(&format!("{e}")))?;
+        let out =
+            moodwave_psp_orig::analyze_pcm(&pcm).map_err(|e| JsError::new(&format!("{e}")))?;
         // Dynamic Normalizer inputs (ADR-018): loudness measured on a
         // measurement-only mono downmix of the decoded PCM (never fed to the
         // engine); gain is a pure function of it, stored for playback.

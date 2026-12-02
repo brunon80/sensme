@@ -26,6 +26,21 @@ edit here.
 These pins are enforced by `tests/integrity.rs` (pure-std SHA-256, no external
 dependency, so the frozen `Cargo.toml` stays byte-identical).
 
+## Lint policy (Phase 17A, C-1)
+
+This crate is **excluded from the Cargo workspace** (`Cargo.toml` →
+`exclude = ["crates/sensme-orig"]`) so application lint gates never touch it:
+
+- `cargo fmt` runs over an explicit per-member package list in CI (plain
+  `cargo fmt --all` would still format in-workspace path dependencies);
+- `cargo clippy --workspace` covers only the maintained crates — the excluded
+  path dependency gets capped lints;
+- the crate's own tests (integrity pins + 3 engine unit tests) run explicitly:
+  `cargo test --manifest-path crates/sensme-orig/Cargo.toml`.
+
+Never "fix" a lint or format diff in the five pinned files: the diff is
+expected and the pins outrank the linter.
+
 ## What is NOT vendored
 
 Only the production inventory (the five files above) is copied. The frozen

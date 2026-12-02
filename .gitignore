@@ -1,5 +1,6 @@
 # Rust
 /target
+crates/sensme-orig/target/
 **/*.rs.bk
 
 # Generated wasm package (regenerate: wasm-pack build crates/moodwave-wasm --target web --out-dir pkg)

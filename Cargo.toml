@@ -1,6 +1,14 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# Vendored-code lint policy (Phase 17A, C-1): the frozen PSP engine is
+# byte-for-byte pinned to the Phase 14 release (see crates/sensme-orig/VENDORED.md
+# and tests/integrity.rs). It must never be reformatted or lint-edited, so it is
+# excluded from the workspace: cargo caps lints for non-member path dependencies,
+# and `cargo fmt --all` / `cargo clippy --workspace` then cover exactly the
+# maintained crates. Its tests still run explicitly in CI:
+#   cargo test --manifest-path crates/sensme-orig/Cargo.toml
+exclude = ["crates/sensme-orig"]
 
 [workspace.package]
 version = "0.1.0"

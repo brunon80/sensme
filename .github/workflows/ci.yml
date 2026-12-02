@@ -15,9 +15,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: rustup component add rustfmt clippy
-      - run: cargo fmt --all --check
+      # Vendored-code lint policy (Phase 17A, C-1): crates/sensme-orig is
+      # byte-for-byte SHA-256-pinned to the Phase 14 release (VENDORED.md,
+      # tests/integrity.rs) and must never be reformatted or lint-edited. It is
+      # excluded from the workspace, but `cargo fmt --all` still formats
+      # in-workspace path dependencies, so formatting runs over an explicit
+      # per-member package list instead. Clippy's `--workspace` covers exactly
+      # the maintained crates (the excluded path dep gets capped lints).
+      - run: cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(" ".join("-p "+p["name"] for p in json.load(sys.stdin)["packages"]))' | xargs cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # The vendored crate is not a workspace member, so its integrity-pinning
+      # and engine unit tests run explicitly.
+      - run: cargo test --manifest-path crates/sensme-orig/Cargo.toml
 
   aarch64:
     name: "aarch64 (determinism gate: golden vectors ±1e-4)"

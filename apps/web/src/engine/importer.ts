@@ -146,6 +146,17 @@ export interface RebuildProgress {
   errors: number;
 }
 
+/** Outcome of a rebuild pass (Phase 17A, H-1). `done` is true only when every
+ * record was processed and persisted without cancellation — callers must treat
+ * `!done || errors > 0` as "library not fully migrated" and must NOT record
+ * the engine fingerprint for such a pass (the stale fingerprint makes the next
+ * boot retry; reprocessing is idempotent). */
+export interface RebuildResult {
+  done: boolean;
+  errors: number;
+  cancelled: boolean;
+}
+
 /** Clear every stored analysis + classification and recreate them from the
  * stored audio bytes with the faithful PSP engine (Options → Database
  * Settings). Metadata (tags, artwork, favourite/blocked flags) is kept;
@@ -154,11 +165,15 @@ export async function rebuildLibrary(
   records: LibraryRecord[],
   onProgress: (p: RebuildProgress) => void,
   shouldCancel?: () => boolean,
-): Promise<number> {
+): Promise<RebuildResult> {
   let done = 0;
   let errors = 0;
+  let cancelled = false;
   for (const rec of records) {
-    if (shouldCancel?.()) break;
+    if (shouldCancel?.()) {
+      cancelled = true;
+      break;
+    }
     onProgress({ done, total: records.length, current: rec.name, errors });
     try {
       const bytes = await getAudioBytes(rec.id);
@@ -181,5 +196,5 @@ export async function rebuildLibrary(
     // Yield to the event loop so the PSP UI keeps animating.
     await new Promise((r) => setTimeout(r, 0));
   }
-  return done - errors;
+  return { done: !cancelled && done === records.length, errors, cancelled };
 }

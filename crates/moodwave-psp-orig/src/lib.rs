@@ -15,7 +15,7 @@
 //! validated vs captures, **[I]** inferred, **[U]** unvalidated.
 
 use sensme_orig::tables::SLOT_CAT;
-use sensme_orig::{CATEGORY_TO_BIT, NativeChain, Session};
+use sensme_orig::{NativeChain, Session, CATEGORY_TO_BIT};
 
 /// Engine version pin recorded on every analysis (`algorithm_version` /
 /// `weights_version`). Bump only on a re-vendor of a new frozen release.
@@ -34,8 +34,8 @@ const ENGINE_RATE: u64 = 22_050;
 /// PSP category names in `CATEGORY_NAMES` order (category-ID order, 0..12).
 /// Exposed for diagnostics only; the mask itself is DB-column bits.
 pub const PSP_CATEGORY_NAMES: [&str; 13] = [
-    "jazz", "midnight", "morning", "night", "daytime", "active", "slow", "happy", "rock", "twilight",
-    "sad", "ballad", "dance",
+    "jazz", "midnight", "morning", "night", "daytime", "active", "slow", "happy", "rock",
+    "twilight", "sad", "ballad", "dance",
 ];
 
 /// PSP category index (0..12, `PSP_CATEGORY_NAMES` order) → index into
@@ -144,7 +144,7 @@ fn fallback_mask_db(pairs: &[i64; 20]) -> u32 {
             continue;
         }
         let v = pairs[s];
-        if best.map_or(true, |(bv, _)| v < bv) {
+        if best.is_none_or(|(bv, _)| v < bv) {
             best = Some((v, cat as usize));
         }
     }
@@ -402,7 +402,12 @@ mod tests {
             let mask = CATEGORY_TO_BIT[cat];
             let s = channel_scores(mask);
             let set: Vec<usize> = (0..13).filter(|i| s[*i] >= 0.5).collect();
-            assert_eq!(set, vec![PSP_TO_CORE[cat]], "category {cat} ({}) mis-mapped", PSP_CATEGORY_NAMES[cat]);
+            assert_eq!(
+                set,
+                vec![PSP_TO_CORE[cat]],
+                "category {cat} ({}) mis-mapped",
+                PSP_CATEGORY_NAMES[cat]
+            );
         }
     }
 

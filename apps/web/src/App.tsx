@@ -169,15 +169,26 @@ export default function App() {
         if (recs.length > 0) {
           setUpdate({ active: true, done: 0, total: recs.length, errors: 0, skipped: 0, kind: "rebuild" });
           cancelImportRef.current = false;
-          await rebuildLibrary(
+          const res = await rebuildLibrary(
             recs,
             (p) => setUpdate({ active: true, done: p.done, total: p.total, errors: p.errors, skipped: 0, kind: "rebuild" }),
             () => cancelImportRef.current,
           );
           setUpdate((u) => ({ ...u, active: false }));
           recs = await reload();
+          // H-1: record the fingerprint only after a clean, complete pass.
+          // A cancelled or partially failed rebuild leaves the fingerprint
+          // stale so the next boot retries (reprocessing is idempotent).
+          if (res.done && res.errors === 0) {
+            await setEngineFingerprint(fp);
+          } else {
+            console.warn(
+              `engine migration incomplete (errors=${res.errors}, cancelled=${res.cancelled}); will retry on next boot`,
+            );
+          }
+        } else {
+          await setEngineFingerprint(fp);
         }
-        await setEngineFingerprint(fp);
       }
       if (recs.length === 0) {
         setScreen("empty");
@@ -356,16 +367,23 @@ export default function App() {
     // stored audio bytes with the faithful PSP engine.
     setUpdate({ active: true, done: 0, total: recs.length, errors: 0, skipped: 0, kind: "rebuild" });
     cancelImportRef.current = false;
-    await rebuildLibrary(
+    const res = await rebuildLibrary(
       recs,
       (p) => setUpdate({ active: true, done: p.done, total: p.total, errors: p.errors, skipped: 0, kind: "rebuild" }),
       () => cancelImportRef.current,
     );
     setUpdate((u) => ({ ...u, active: false }));
-    // The library now reflects the current engine; keep the stored fingerprint
-    // in sync so boot does not re-trigger the migration.
+    // H-1: keep the stored fingerprint in sync (so boot does not re-trigger
+    // the migration) only after a clean, complete pass; a cancelled or
+    // partially failed rebuild leaves it stale so the work is retried.
     const cm = engine.contract();
-    if (cm) await setEngineFingerprint(engineFingerprint(cm));
+    if (cm && res.done && res.errors === 0) {
+      await setEngineFingerprint(engineFingerprint(cm));
+    } else {
+      console.warn(
+        `rebuild incomplete (errors=${res.errors}, cancelled=${res.cancelled}); library stays marked stale for retry`,
+      );
+    }
     const fresh = await reload();
     if (fresh.length > 0 && npEntry) rebuildQueue(npEntry, selection, fresh);
   }, [update.active, reload, npEntry, selection]);

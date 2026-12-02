@@ -48,8 +48,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
             w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
         }
         for i in 16..64 {
-            let s0 =
-                w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16]
                 .wrapping_add(s0)
@@ -103,10 +102,22 @@ fn hex(bytes: &[u8]) -> String {
 
 /// (relative path, expected SHA-256) for the complete production inventory.
 const PINS: [(&str, &str); 5] = [
-    ("Cargo.toml", "d22993b07220c07b99b70340851c07f32f887b84281b215eb3d7e04af32880c4"),
-    ("Cargo.lock", "ecbb549a9d4396057d7aac2add0363ba2468626a2413a13d7168a55c795f4f5a"),
-    ("src/lib.rs", "2145292f9f49e2ac0d4ffe33b1cf3fd78c70e66cc63efff461b67d312c52599a"),
-    ("src/tables.rs", "f6a23351f895df4efcef8d4865d6e7645894cd3058ef136dd079362c586e49d6"),
+    (
+        "Cargo.toml",
+        "d22993b07220c07b99b70340851c07f32f887b84281b215eb3d7e04af32880c4",
+    ),
+    (
+        "Cargo.lock",
+        "ecbb549a9d4396057d7aac2add0363ba2468626a2413a13d7168a55c795f4f5a",
+    ),
+    (
+        "src/lib.rs",
+        "2145292f9f49e2ac0d4ffe33b1cf3fd78c70e66cc63efff461b67d312c52599a",
+    ),
+    (
+        "src/tables.rs",
+        "f6a23351f895df4efcef8d4865d6e7645894cd3058ef136dd079362c586e49d6",
+    ),
     (
         "src/tables_resample.rs",
         "fc65f4c26a659c7a78fe883e9973fe09c874ca699c8720fe24240afac6f5326d",
@@ -138,7 +149,10 @@ fn vendored_files_match_phase14_pins() {
         let bytes = fs::read(&path)
             .unwrap_or_else(|e| panic!("cannot read vendored file {}: {e}", path.display()));
         let got = hex(&sha256(&bytes));
-        assert_eq!(got, want, "vendored file {rel} drifted from the Phase 14 pin");
+        assert_eq!(
+            got, want,
+            "vendored file {rel} drifted from the Phase 14 pin"
+        );
     }
 }
 
@@ -147,11 +161,11 @@ fn vendored_files_match_phase14_pins() {
 /// to compile — catching accidental edits to the frozen source.
 #[test]
 fn public_surface_is_intact() {
-    use sensme_orig::{
-        analyze_native, categories_to_mask, native_downmix, native_rate_index, CATEGORY_TO_BIT,
-        NativeChain, Session,
-    };
     use sensme_orig::tables::{SLOT_CAT, SLOT_KIND};
+    use sensme_orig::{
+        analyze_native, categories_to_mask, native_downmix, native_rate_index, NativeChain,
+        Session, CATEGORY_TO_BIT,
+    };
 
     // Types / signatures the adapter relies on.
     let _: fn(&[i16], u32, u32) -> u32 = analyze_native;
