@@ -1,7 +1,6 @@
-//! `moodwave` CLI — analysis, classification, and benchmarking entry point.
+//! `moodwave` CLI — scan, export, and PSP-engine analysis entry point.
 //!
-//! All subcommands are live: `analyze`, `scan`, `classify`, `export`,
-//! `bench`, `generate`, `tune`.
+//! Live subcommands: `psp-analyze`, `scan`, `export`.
 
 use std::path::{Path, PathBuf};
 
@@ -17,22 +16,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Analyze an audio file and print its versioned feature vector
-    Analyze {
+    /// Analyze an audio file with the frozen PSP SensMe Channels engine
+    PspAnalyze {
         path: String,
-        /// Also store the analysis in the library (track must be scanned first)
+        /// Print per-slot pair scores
         #[arg(long)]
-        save: bool,
-        /// Library database file
-        #[arg(long, default_value = "~/.moodwave/library.db")]
-        db: String,
-    },
-    /// Classify stored feature vectors into tone axes and channels
-    Classify {
-        track_id: Option<u64>,
-        /// Library database file
-        #[arg(long, default_value = "~/.moodwave/library.db")]
-        db: String,
+        pairs: bool,
     },
     /// Scan a directory into the local library
     Scan {
@@ -47,34 +36,6 @@ enum Command {
         #[arg(long, default_value = "~/.moodwave/library.db")]
         db: String,
         /// Output file (default: stdout)
-        #[arg(short, long)]
-        out: Option<String>,
-    },
-    /// Analyze an audio file with the faithful PSP SensMe Channels algorithm
-    PspAnalyze {
-        path: String,
-        /// Print per-slot pair scores
-        #[arg(long)]
-        pairs: bool,
-    },
-    /// Run a benchmark dataset and print the agreement report
-    Bench { dataset: String },
-    /// Generate the deterministic synthetic bench dataset
-    Generate {
-        /// Output JSON path
-        #[arg(short, long, default_value = "bench/datasets/synthetic-v1.json")]
-        out: String,
-        /// Variants per covered channel (8 channels covered)
-        #[arg(long, default_value_t = 27)]
-        per_channel: usize,
-    },
-    /// Tune classifier weights against a benchmark dataset
-    Tune {
-        dataset: String,
-        /// Sweeps over all parameters
-        #[arg(long, default_value_t = 3)]
-        rounds: usize,
-        /// Write tuned weights JSON here
         #[arg(short, long)]
         out: Option<String>,
     },
@@ -93,42 +54,34 @@ fn expand_tilde(path: &str) -> std::path::PathBuf {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Analyze { path, save, db } => {
-            let fv = moodwave_audio::analyze_file(&path)?;
-            if save {
-                let db_path = expand_tilde(&db);
-                if let Some(parent) = db_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut lib = moodwave_core::Library::open(&db_path)?;
-                let abs = std::path::absolute(Path::new(&path))?
-                    .to_string_lossy()
-                    .into_owned();
-                let track = lib.track_by_path(&abs)?.ok_or_else(|| {
-                    anyhow::anyhow!("track not in library; run `scan` first: {abs}")
-                })?;
-                lib.store_analysis(track.id, &fv)?;
-            }
-            println!("{}", serde_json::to_string_pretty(&fv)?);
-        }
         Command::PspAnalyze { path, pairs } => {
-            let audio = moodwave_audio::load_mono(&path, 22_050)?;
-            let res = moodwave_psp::analyze_f32(&audio.samples, audio.sample_rate as u32);
-            println!("algorithm: {}", moodwave_psp::PSP_ALGORITHM_VERSION);
+            let pcm = moodwave_audio::load_pcm(&path)?;
+            let out = moodwave_psp_orig::analyze_pcm(&pcm)?;
+            println!("algorithm: {}", moodwave_psp_orig::PSP_ENGINE_VERSION);
             println!(
-                "chunks={} runs={} mask={:013b}",
-                res.chunks, res.runs, res.mask
+                "fed={} chunks={} runs={} mask={:#06x}",
+                out.fed_chunks, out.chunks, out.runs, out.mask
             );
-            let names = moodwave_psp::mask_names(res.mask);
+            // Map the DB-column-bit mask onto the core channel set.
+            let scores = moodwave_psp_orig::channel_scores(out.mask);
+            let names: Vec<&str> = scores
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| **s >= 0.5)
+                .map(|(i, _)| moodwave_core::models::Channel::ALL[i].id())
+                .collect();
             if names.is_empty() {
                 println!("channels: (none)");
             } else {
                 println!("channels: {}", names.join(", "));
             }
-            println!("kind2: {:?}", res.kind2);
-            println!("kind3: {:?}", res.kind3);
+            if out.fallback_applied {
+                println!("note: gate-block fallback applied (non-native heuristic)");
+            }
+            println!("kind2: {:?}", out.kind2);
+            println!("kind3: {:?}", out.kind3);
             if pairs {
-                for (i, p) in res.pairs.iter().enumerate() {
+                for (i, p) in out.pairs.iter().enumerate() {
                     println!("  slot {i:2}: {p}");
                 }
             }
@@ -144,34 +97,6 @@ fn main() -> Result<()> {
                 "scan complete: {} added, {} updated, {} unchanged, {} skipped",
                 stats.added, stats.updated, stats.unchanged, stats.skipped
             );
-        }
-        Command::Classify { track_id, db } => {
-            let db_path = expand_tilde(&db);
-            let mut lib = moodwave_core::Library::open(&db_path)?;
-            let tracks = match track_id {
-                Some(id) => vec![lib.track_by_id(moodwave_core::models::TrackId(id))?],
-                None => lib.all_tracks()?,
-            };
-            let mut classified = 0usize;
-            for track in tracks {
-                let fv = match lib.analysis_for(track.id) {
-                    Ok(fv) => fv,
-                    Err(moodwave_core::CoreError::AnalysisMissing(_)) => continue,
-                    Err(e) => return Err(e.into()),
-                };
-                let (axes, channels) = moodwave_classify::classify(&fv)?;
-                lib.store_classification(track.id, &axes, &channels)?;
-                classified += 1;
-                let top = channels
-                    .scores
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                    .map(|(i, s)| format!("{} ({s:.2})", moodwave_core::models::Channel::ALL[i].id()))
-                    .unwrap_or_default();
-                println!("{}: top channel {top}", track.path);
-            }
-            println!("classified {classified} track(s)");
         }
         Command::Export { db, out } => {
             let db_path = expand_tilde(&db);
@@ -194,35 +119,6 @@ fn main() -> Result<()> {
                     std::fs::write(p, text)?;
                 }
                 None => println!("{text}"),
-            }
-        }
-        Command::Bench { dataset } => {
-            let report = moodwave_bench::run_bench(&dataset)?;
-            println!("{report}");
-        }
-        Command::Generate { out, per_channel } => {
-            if let Some(parent) = Path::new(&out).parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let n = moodwave_bench::generate_synthetic_dataset(per_channel, &out)?;
-            println!("wrote {n} tracks to {out}");
-        }
-        Command::Tune {
-            dataset,
-            rounds,
-            out,
-        } => {
-            let res = moodwave_bench::run_tune(&dataset, rounds)?;
-            println!("{}", res.baseline.render());
-            println!("== tuned ==");
-            println!("{}", res.tuned.render());
-            println!(
-                "macro F1: {:.3} -> {:.3}",
-                res.baseline.macro_f1, res.tuned.macro_f1
-            );
-            if let Some(path) = out {
-                let json = moodwave_bench::weights_to_json(&res.axis_weights, &res.channel_weights)?;
-                std::fs::write(path, json)?;
             }
         }
     }

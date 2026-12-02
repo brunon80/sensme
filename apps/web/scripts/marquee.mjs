@@ -19,11 +19,11 @@ page.on("pageerror", (e) => {
   process.exit(1);
 });
 await page.goto(URL, { waitUntil: "load" });
-await page.waitForFunction(() => !!window.__moodwave?.engine.contract()?.algorithmVersion, null, { timeout: 20000 });
+await page.waitForFunction(() => !!window.__moodwave?.engine.contract()?.pspAlgorithmVersion, null, { timeout: 20000 });
 
 // Fresh library: tone.mp3 with a long ID3v2.3 tag prepended.
 await page.evaluate(async () => {
-  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave", 1); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave"); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
   for (const s of ["tracks", "audio"]) await new Promise((res, rej) => { const t = db.transaction(s, "readwrite"); t.objectStore(s).clear(); t.oncomplete = res; t.onerror = () => rej(t.error); });
 });
 await page.evaluate(async (meta) => {
@@ -81,7 +81,7 @@ ok("text position advances over time");
 
 // 3. A short title stays static (no marquee class, ellipsis path intact).
 await page.evaluate(async () => {
-  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave", 1); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave"); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
   const keys = await new Promise((res, rej) => { const t = db.transaction("tracks", "readonly"); const r = t.objectStore("tracks").getAllKeys(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
   if (keys.length === 0) throw new Error("no track in library");
   const rec = await new Promise((res, rej) => { const t = db.transaction("tracks", "readonly"); const r = t.objectStore("tracks").get(keys[0]); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });

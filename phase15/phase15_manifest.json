@@ -1,0 +1,94 @@
+{
+  "phase": "15",
+  "kind": "phase15_manifest",
+  "generated_utc": "2026-12-02T18:16:34Z",
+  "objective": "Integration discovery and architecture between the frozen Phase-14 SensMe reconstruction engine and the Moodwave application. Planning only; no implementation.",
+  "main_application_repository": {
+    "path": "/home/bruno/projects/sensme",
+    "git": true,
+    "branch": "main",
+    "head_at_phase_start": "40ac279",
+    "remote": "git@github.com:brunon80/sensme.git"
+  },
+  "frozen_rust_repository": {
+    "path": "/home/bruno/projects/decomps/sensme_channels",
+    "git": false,
+    "release_id": "sensme-orig-0.1.0-phase14-frozen",
+    "candidate_rejected": "/home/bruno/projects/sensme_channels/sensme-orig (stale partial copy, no release artifacts)"
+  },
+  "frozen_baseline_hashes_verified": {
+    "method": "sha256 recomputed 2026-12-02 and compared against release/release_manifest.json + release/release_integrity.json; see phase15/verify_frozen_baseline.py (PASS, 16/16)",
+    "sensme-orig/src/lib.rs": "2145292f9f49e2ac0d4ffe33b1cf3fd78c70e66cc63efff461b67d312c52599a",
+    "sensme-orig/src/tables.rs": "f6a23351f895df4efcef8d4865d6e7645894cd3058ef136dd079362c586e49d6",
+    "sensme-orig/src/tables_resample.rs": "fc65f4c26a659c7a78fe883e9973fe09c874ca699c8720fe24240afac6f5326d",
+    "sensme-orig/Cargo.toml": "d22993b07220c07b99b70340851c07f32f887b84281b215eb3d7e04af32880c4",
+    "sensme-orig/Cargo.lock": "ecbb549a9d4396057d7aac2add0363ba2468626a2413a13d7168a55c795f4f5a",
+    "sensme-orig/tests/native_dsp.rs": "5cb3b2223731c284025569439d1c9d6ef22308e3be22fff58d8ed5f3c9e4d0db",
+    "sensme-orig/tests/selection.rs": "0ed60aa3dbf07a090aa64e3b1a2aa397c21c5e6ab9998a1a4bb625dac1178058",
+    "sensme-orig/tests/query_gate.rs": "4ce2b9ba288c79aa44a9bab3572a95c5b62bbe1942d34d80f6cd7880a357972b",
+    "docs/reverse-engineering/SENSME_RELEASE_SPEC.md": "06a12bb395e2822701c0b53a849a70c828a67698b7c3bedacae22dba07ffc96a",
+    "docs/reverse-engineering/SENSME_RELEASE_COMPATIBILITY.md": "0121d76bbd8adee12c84ec0526c4beb5ac9b5349b255d6869415d0ad4d92dfe5",
+    "docs/reverse-engineering/SENSME_RUST_API_CONTRACT.md": "b4f5bc045f090d459223b0adbe4cc3975bf4eda3a0d5ef51edad2158448f9685",
+    "docs/reverse-engineering/SENSME_WASM_READINESS.md": "950ee17e166558e5aa8b55f3c09634b504451271a98db3ba872f08b5c6bc27e9",
+    "release/production_inventory.json": "c578d1dd793649b1aadeeb65e85c6188eb586b2d50120b5aa7a8402d3a89210a",
+    "release/wasm_readiness.json": "e7bdd429d186dc60a49022512d3fe6f1e686bfaddf5bd34a64dac03d7eb0d893",
+    "container_files_note": "release/release_manifest.json and release/release_integrity.json self-update during the release finalize pass (their own deliverable_hashes_note); excluded from comparison, production_unchanged_since_freeze=true inside release_integrity.json"
+  },
+  "wasm_compile_recheck": {
+    "command": "cargo build --release --target wasm32-unknown-unknown --lib",
+    "rc": 0,
+    "artifact": "sensme-orig/target/wasm32-unknown-unknown/release/libsensme_orig.rlib (rlib, not loadable)",
+    "impact": "only target/ build output written; production source hashes re-verified unchanged after build"
+  },
+  "deliverables": {
+    "docs/integration/SENSME_INTEGRATION_DISCOVERY.md": "b52028cdf8c55cdc597abe0a66a189fbdd9b10a34971ddffc7d469443340b4fd",
+    "docs/integration/SENSME_AUDIO_DECODING_ARCHITECTURE.md": "fcbb85479eb9bf0f6c6db99c7691925b83ea4e0551db46dae16b1af1f0967972",
+    "docs/integration/SENSME_WASM_BRIDGE_ARCHITECTURE.md": "2b42590e805c3291c0b8a2fb5a18a1e049663b7d57cbc88592752f8b4f64dde6",
+    "docs/integration/SENSME_CLASSIFICATION_PIPELINE.md": "c0e1eb04d8028fb2133d3965402f0560e25ab079ed005e1b8414867c972be58b",
+    "docs/integration/SENSME_PERSISTENCE_ARCHITECTURE.md": "be4b402548e27c804aa93f0b4fd964d532c5a3a859daa78bbff8480125ffa827",
+    "docs/integration/SENSME_CROSS_PLATFORM_ARCHITECTURE.md": "e7f2eb50e19ff54304be2b1a88a0f5d0173d8fc652e4c6d87eed824efb7bdb6c",
+    "docs/integration/SENSME_INTEGRATION_TEST_PLAN.md": "cce4a30f1bd2a7fb910eca9d6c45508b02f447316ff0136d1939308eaf466cbd",
+    "phase15/architecture_decisions.json": "868215c0c3555999d3a87332bfb6564661e6e4d1ce33776576d019f3de517a32",
+    "phase15/integration_inventory.json": "48f585957fcaa5a19739e83b60fd8ff74ae7b6c13a52fbcd22f0a6eb200744f2",
+    "phase15/verify_frozen_baseline.py": "ee2ed14307c639c8623a768d8eabccfb563a1d30b9f3b52bd0c39bcc736bdf9e"
+  },
+  "production_integrity": {
+    "main_app_tracked_files_modified": false,
+    "main_app_note": "git status shows only new untracked Phase-15 deliverables (docs/integration/, phase15/); zero modified tracked files; no commits or pushes created",
+    "frozen_repo_production_modified": false,
+    "frozen_repo_note": "all production/test/doc/release hashes match the Phase-14 manifest; only target/ build output written by the permitted wasm32 compile re-check",
+    "no_wasm_bindings_added": true,
+    "no_dependencies_added": true,
+    "no_ui_changes": true,
+    "no_new_database": true
+  },
+  "unresolved_items": [
+    "D-8 analysis window policy (whole track vs PSP-style ~45 s / 969-chunk window + seek heuristic)",
+    "D-9 gate-blocked mask fallback product rule (keep with corrected bit layout vs faithful empty mask)",
+    "D-10 unsupported sample-rate policy (reject vs labeled non-faithful host resample)",
+    "D-11 mono input labeling policy (GAP-6)",
+    "D-12 f32->i16 conversion constant pin",
+    "D-13 loudness measurement input change + LOUDNESS_VERSION bump",
+    "D-14 moodwave-psp retirement plan",
+    "Safari web gate not currently exercised by app CI (flagged, not blocking)"
+  ],
+  "acceptance_criteria_status": {
+    "1_main_app_verified": "PASS",
+    "2_frozen_repo_located_and_verified": "PASS (candidate ambiguity resolved and documented)",
+    "3_boundaries_documented": "PASS",
+    "4_phase14_baseline_verified_unchanged": "PASS (16/16 hashes; wasm recheck non-invasive)",
+    "5_app_architecture_understood_from_source": "PASS",
+    "6_audio_decoding_documented": "PASS",
+    "7_pcm_contract_precise": "PASS",
+    "8_double_resampling_prevented": "PASS (structural: new decode entry forbids downmix/resample; F-2 documented)",
+    "9_wasm_bridge_recommendation_justified": "PASS (D-2)",
+    "10_worker_memory_architecture_documented": "PASS (estimates labeled; no measured numbers claimed)",
+    "11_persistence_uses_existing_architecture": "PASS (IndexedDB reused; no new DB)",
+    "12_cross_platform_constraints_explicit": "PASS",
+    "13_psp_ui_preservation_guaranteed": "PASS (unchanged JS/contract boundary; UI consumers untouched)",
+    "14_testing_regression_strategy_complete": "PASS",
+    "15_deliverables_and_hashes_verified": "PASS (this manifest)",
+    "16_no_production_source_modified": "PASS",
+    "17_no_commits_or_pushes": "PASS"
+  }
+}

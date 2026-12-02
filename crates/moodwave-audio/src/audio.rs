@@ -1,26 +1,22 @@
-//! Decoding to mono f32 at the analysis sample rate (ADR-015).
+//! Decoding to interleaved i16 PCM at the original rate/channels (ADR-015,
+//! Phase 16).
 //!
-//! Decode via symphonia (pure Rust, ADR-002), downmix to mono, resample to
-//! the target rate via rubato's FFT resampler (fixed ratio, high quality).
+//! Decode via symphonia (pure Rust, ADR-002). The frozen PSP engine performs
+//! its own PSP-faithful downmix + resample internally, so this crate hands it
+//! the **original-rate interleaved i16 PCM** it was validated against — no
+//! downmix, no resample, no normalization here (D-3).
 
 use std::fs::File;
 
 use thiserror::Error;
 
-/// Mono audio at a known sample rate, samples in `-1.0..=1.0`.
-#[derive(Debug, Clone)]
-pub struct Audio {
-    pub sample_rate: usize,
-    pub samples: Vec<f32>,
-}
+use moodwave_psp_orig::Pcm;
 
-impl Audio {
-    pub fn duration_secs(&self) -> f32 {
-        self.samples.len() as f32 / self.sample_rate as f32
-    }
-}
+/// Version pin for the f32→i16 PCM conversion (D-12). Bump only if the
+/// conversion formula changes; recorded alongside analyses for reproducibility.
+pub const PCM_CONVERSION_VERSION: &str = "f32i16-1";
 
-/// Errors from the decode/resample stage.
+/// Errors from the decode stage.
 #[derive(Debug, Error)]
 pub enum AudioError {
     #[error("cannot read file {path}: {source}")]
@@ -36,21 +32,14 @@ pub enum AudioError {
     #[error("decode error in {0}")]
     Decode(String),
 
-    #[error("resample error in {path}: {source}")]
-    Resample {
-        path: String,
-        source: rubato::ResampleError,
-    },
-
     #[error("decoded audio is empty: {0}")]
     Empty(String),
 }
 
-/// Decode `path` to mono f32 at `target_rate` Hz.
-///
-/// Decode errors on individual packets are skipped (corrupt frames should not
-/// fail the whole analysis); a file with no decodable audio errors.
-pub fn load_mono(path: &str, target_rate: usize) -> Result<Audio, AudioError> {
+/// Decode `path` to interleaved i16 PCM at the **original** decoded rate and
+/// channel count — the frozen engine's input contract (D-3). No downmix, no
+/// resample, no normalization.
+pub fn load_pcm(path: &str) -> Result<Pcm, AudioError> {
     let file = File::open(path).map_err(|source| AudioError::Io {
         path: path.to_string(),
         source,
@@ -62,16 +51,13 @@ pub fn load_mono(path: &str, target_rate: usize) -> Result<Audio, AudioError> {
     {
         hint.with_extension(ext);
     }
-    decode_reader(path, file, &hint, target_rate)
+    decode_pcm_reader(path, file, &hint)
 }
 
-/// Decode in-memory audio bytes (filename `label` used only for the format
-/// hint and error messages) to mono f32 at `target_rate` Hz. This is the
-/// entry point for shells without a filesystem (web/wasm, ADR-016).
-///
-/// # Errors
-/// Same as [`load_mono`].
-pub fn load_mono_bytes(label: &str, bytes: &[u8], target_rate: usize) -> Result<Audio, AudioError> {
+/// Decode in-memory audio bytes (filename `label` used only for the format hint
+/// and error messages) to interleaved i16 PCM at the original rate/channels.
+/// This is the analysis entry point for the frozen PSP engine (web/wasm).
+pub fn load_pcm_bytes(label: &str, bytes: &[u8]) -> Result<Pcm, AudioError> {
     let mut hint = symphonia::core::formats::probe::Hint::new();
     if let Some(ext) = std::path::Path::new(label)
         .extension()
@@ -79,20 +65,14 @@ pub fn load_mono_bytes(label: &str, bytes: &[u8], target_rate: usize) -> Result<
     {
         hint.with_extension(ext);
     }
-    decode_reader(
-        label,
-        std::io::Cursor::new(bytes.to_vec()),
-        &hint,
-        target_rate,
-    )
+    decode_pcm_reader(label, std::io::Cursor::new(bytes.to_vec()), &hint)
 }
 
-fn decode_reader<R>(
+fn decode_pcm_reader<R>(
     label: &str,
     reader: R,
     hint: &symphonia::core::formats::probe::Hint,
-    target_rate: usize,
-) -> Result<Audio, AudioError>
+) -> Result<Pcm, AudioError>
 where
     R: symphonia::core::io::MediaSource + 'static,
 {
@@ -100,16 +80,32 @@ where
     if interleaved.is_empty() {
         return Err(AudioError::Empty(label.to_string()));
     }
-    let mono = downmix_mono(interleaved, channels);
-    let samples = if rate == target_rate {
-        mono
-    } else {
-        resample(&mono, rate, target_rate, label)?
-    };
-    Ok(Audio {
-        sample_rate: target_rate,
+    let samples: Vec<i16> = interleaved.iter().map(|&f| f32_to_i16(f)).collect();
+    Ok(Pcm {
+        sample_rate: rate as u32,
+        channels: channels as u16,
         samples,
     })
+}
+
+/// Pinned f32 (−1..=1) → i16 conversion (D-12). Deterministic on every platform.
+///
+/// * scale ×32767 (maps [−1,1] → [−32767,32767])
+/// * round half away from zero (`f32::round`)
+/// * clamp to the i16 range after rounding
+/// * NaN → 0; +Inf → +32767; −Inf → −32768
+fn f32_to_i16(f: f32) -> i16 {
+    if f.is_nan() {
+        return 0;
+    }
+    let scaled = (f * 32767.0).round();
+    if scaled >= 32767.0 {
+        32767
+    } else if scaled <= -32768.0 {
+        -32768
+    } else {
+        scaled as i16
+    }
 }
 
 fn decode_interleaved_f32<R>(
@@ -191,32 +187,6 @@ where
     Ok((rate, out, channels))
 }
 
-fn downmix_mono(interleaved: Vec<f32>, channels: usize) -> Vec<f32> {
-    if channels <= 1 {
-        return interleaved;
-    }
-    interleaved
-        .chunks(channels)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-        .collect()
-}
-
-fn resample(mono: &[f32], from: usize, to: usize, path: &str) -> Result<Vec<f32>, AudioError> {
-    use rubato::{audioadapter_buffers::direct::InterleavedSlice, Fft, FixedSync, Resampler};
-
-    let mut resampler = Fft::<f32>::new(from, to, 4096, 1, FixedSync::Both)
-        .map_err(|_| AudioError::Decode(format!("{path}: bad rates {from}->{to}")))?;
-    let input = InterleavedSlice::new(mono, 1, mono.len())
-        .map_err(|_| AudioError::Decode(format!("{path}: buffer setup")))?;
-    let owned = resampler
-        .process_all(&input, mono.len(), None)
-        .map_err(|source| AudioError::Resample {
-            path: path.to_string(),
-            source,
-        })?;
-    Ok(owned.take_data())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +224,32 @@ mod tests {
         std::fs::write(path, bytes).expect("write wav");
     }
 
+    fn write_test_wav_stereo(path: &str, rate: usize, samples: &[f32]) {
+        // duplicate the mono signal to both channels
+        let frames = samples.len();
+        let data_len = (frames * 2 * 2) as u32;
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        bytes.extend_from_slice(&(rate as u32).to_le_bytes());
+        bytes.extend_from_slice(&((rate * 4) as u32).to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            bytes.extend_from_slice(&v.to_le_bytes());
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(path, bytes).expect("write wav");
+    }
+
     fn sine(freq: f32, secs: f32, rate: usize) -> Vec<f32> {
         (0..(secs * rate as f32) as usize)
             .map(|n| (2.0 * std::f32::consts::PI * freq * n as f32 / rate as f32).sin() * 0.8)
@@ -261,30 +257,18 @@ mod tests {
     }
 
     #[test]
-    fn decode_wav_resamples_to_target() {
-        let dir = scratch_dir("audio-decode");
-        let wav = dir.join("decode.wav");
-        let wav = wav.to_str().unwrap();
-        write_test_wav(wav, 44_100, &sine(440.0, 1.0, 44_100));
-        let audio = load_mono(wav, 22_050).expect("decode");
-        assert_eq!(audio.sample_rate, 22_050);
-        // ~1 second of audio at 22.05 kHz
-        assert!((audio.samples.len() as f32 - 22_050.0).abs() < 200.0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn decode_preserves_amplitude_scale() {
-        // samples must stay in -1..=1 (f32 normalized), not raw integer scale
+        // decoded f32 stays in -1..=1 (symphonia normalized), so the i16 PCM
+        // peak tracks the source amplitude, not a raw integer scale.
         let dir = scratch_dir("audio-amp");
         let wav = dir.join("amp.wav");
         let wav = wav.to_str().unwrap();
         write_test_wav(wav, 44_100, &sine(440.0, 1.0, 44_100));
-        let audio = load_mono(wav, 22_050).expect("decode");
-        let peak = audio.samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        let pcm = load_pcm(wav).expect("decode");
+        let peak = pcm.samples.iter().map(|s| s.abs()).fold(0i16, i16::max);
         assert!(
-            (peak - 0.8).abs() < 0.05,
-            "decoded peak amplitude {peak}, expected ~0.8"
+            ((peak as f32 / 32767.0) - 0.8).abs() < 0.05,
+            "decoded peak amplitude {peak}, expected ~0.8 full-scale"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -296,7 +280,53 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        let err = load_mono(&missing, 22_050);
+        let err = load_pcm(&missing);
         assert!(matches!(err, Err(AudioError::Io { .. })));
+    }
+
+    // --- PCM-preserving decode entry (Phase 16) ---------------------------
+
+    #[test]
+    fn f32_to_i16_pinned_vectors() {
+        assert_eq!(f32_to_i16(0.0), 0);
+        assert_eq!(f32_to_i16(1.0), 32767);
+        assert_eq!(f32_to_i16(-1.0), -32767);
+        assert_eq!(f32_to_i16(f32::NAN), 0);
+        assert_eq!(f32_to_i16(f32::INFINITY), 32767);
+        assert_eq!(f32_to_i16(f32::NEG_INFINITY), -32768);
+        // round half away from zero: 0.5 * 32767 = 16383.5 → 16384
+        assert_eq!(f32_to_i16(0.5), 16384);
+        assert_eq!(f32_to_i16(-0.5), -16384);
+        // beyond full scale clamps
+        assert_eq!(f32_to_i16(2.0), 32767);
+        assert_eq!(f32_to_i16(-2.0), -32768);
+    }
+
+    #[test]
+    fn load_pcm_bytes_preserves_rate_and_channels() {
+        let dir = scratch_dir("audio-pcm");
+        let wav = dir.join("pcm.wav");
+        let wav = wav.to_str().unwrap();
+        write_test_wav(wav, 44_100, &sine(440.0, 1.0, 44_100));
+        let bytes = std::fs::read(wav).unwrap();
+        let pcm = load_pcm_bytes("pcm.wav", &bytes).expect("decode pcm");
+        assert_eq!(pcm.sample_rate, 44_100); // original rate, NOT resampled
+        assert_eq!(pcm.channels, 1); // mono stays mono
+        assert!((pcm.samples.len() as i64 - 44_100).abs() < 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_pcm_bytes_stereo_is_interleaved() {
+        let dir = scratch_dir("audio-pcm-st");
+        let wav = dir.join("st.wav");
+        let wav = wav.to_str().unwrap();
+        write_test_wav_stereo(wav, 48_000, &sine(440.0, 1.0, 48_000));
+        let bytes = std::fs::read(wav).unwrap();
+        let pcm = load_pcm_bytes("st.wav", &bytes).expect("decode pcm stereo");
+        assert_eq!(pcm.sample_rate, 48_000);
+        assert_eq!(pcm.channels, 2);
+        assert_eq!(pcm.samples.len() % 2, 0); // interleaved frames
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

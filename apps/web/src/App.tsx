@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { tokens } from "../../../contracts/design-tokens/tokens";
 import { engine } from "./engine/engine";
-import { allRecords, clearLibrary, getAudioBytes, updateRecord } from "./engine/library";
+import { allRecords, clearLibrary, getAudioBytes, getEngineFingerprint, setEngineFingerprint, updateRecord } from "./engine/library";
 import { importFiles, pickAudioFiles, rebuildLibrary, type ImportProgress } from "./engine/importer";
 import { enrichMissing } from "./engine/metadata";
 import {
@@ -13,7 +13,7 @@ import {
   type MediaControls,
 } from "./engine/mediaSession";
 import { mimeForName, player } from "./engine/player";
-import type { ContractMeta, LibraryRecord } from "./engine/types";
+import { engineFingerprint, type ContractMeta, type LibraryRecord } from "./engine/types";
 import { Carousel } from "./ui/Carousel";
 import { carouselGrid, entryHues, entryTracks, shuffledQueue, todForHour, type CarouselEntry } from "./ui/channels";
 import { captionsFor, detectPlatform, type ActionId } from "./ui/controls";
@@ -156,8 +156,29 @@ export default function App() {
   // Boot: init wasm (contract meta) + load persisted library.
   useEffect(() => {
     void (async () => {
-      setMeta(await engine.ready);
-      const recs = await reload();
+      const m = await engine.ready;
+      setMeta(m);
+      let recs = await reload();
+      // Engine migration (Phase 16): if the stored library was produced by a
+      // different analysis engine (or predates the fingerprint), reprocess it
+      // with the current frozen PSP engine before landing. This reuses the
+      // existing rebuild progress card — the PSP UI is unchanged.
+      const fp = engineFingerprint(m);
+      const stored = await getEngineFingerprint();
+      if (stored !== fp) {
+        if (recs.length > 0) {
+          setUpdate({ active: true, done: 0, total: recs.length, errors: 0, skipped: 0, kind: "rebuild" });
+          cancelImportRef.current = false;
+          await rebuildLibrary(
+            recs,
+            (p) => setUpdate({ active: true, done: p.done, total: p.total, errors: p.errors, skipped: 0, kind: "rebuild" }),
+            () => cancelImportRef.current,
+          );
+          setUpdate((u) => ({ ...u, active: false }));
+          recs = await reload();
+        }
+        await setEngineFingerprint(fp);
+      }
       if (recs.length === 0) {
         setScreen("empty");
         return;
@@ -341,6 +362,10 @@ export default function App() {
       () => cancelImportRef.current,
     );
     setUpdate((u) => ({ ...u, active: false }));
+    // The library now reflects the current engine; keep the stored fingerprint
+    // in sync so boot does not re-trigger the migration.
+    const cm = engine.contract();
+    if (cm) await setEngineFingerprint(engineFingerprint(cm));
     const fresh = await reload();
     if (fresh.length > 0 && npEntry) rebuildQueue(npEntry, selection, fresh);
   }, [update.active, reload, npEntry, selection]);

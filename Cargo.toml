@@ -13,8 +13,6 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 lofty = "0.25"
 rusqlite = { version = "0.43", features = ["bundled"] }
-rustfft = "6"
-rubato = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 symphonia = { version = "0.6", features = ["all"] }
@@ -25,11 +23,10 @@ wasm-bindgen = "0.2"
 serde-wasm-bindgen = "0.6"
 
 moodwave-audio = { path = "crates/moodwave-audio" }
-moodwave-bench = { path = "crates/moodwave-bench" }
-moodwave-classify = { path = "crates/moodwave-classify" }
 moodwave-core = { path = "crates/moodwave-core" }
-moodwave-psp = { path = "crates/moodwave-psp" }
+moodwave-psp-orig = { path = "crates/moodwave-psp-orig" }
 moodwave-wasm = { path = "crates/moodwave-wasm" }
+sensme-orig = { path = "crates/sensme-orig" }
 
 [profile.release]
 lto = "thin"

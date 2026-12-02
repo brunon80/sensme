@@ -10,10 +10,8 @@ license.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 moodwave-audio.workspace = true
-moodwave-bench.workspace = true
-moodwave-classify.workspace = true
 moodwave-core.workspace = true
-moodwave-psp.workspace = true
+moodwave-psp-orig.workspace = true
 serde_json.workspace = true
 
 [[bin]]

@@ -14,11 +14,11 @@ const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
 
 await page.goto(URL, { waitUntil: "load" });
-await page.waitForFunction(() => !!window.__moodwave?.engine.contract()?.algorithmVersion, null, { timeout: 20000 });
+await page.waitForFunction(() => !!window.__moodwave?.engine.contract()?.pspAlgorithmVersion, null, { timeout: 20000 });
 
 // Fresh library.
 await page.evaluate(async () => {
-  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave", 1); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave"); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
   for (const s of ["tracks", "audio"]) await new Promise((res, rej) => { const t = db.transaction(s, "readwrite"); t.objectStore(s).clear(); t.oncomplete = res; t.onerror = () => rej(t.error); });
 });
 
@@ -41,7 +41,11 @@ await page.waitForFunction(() => (document.querySelector(".np-title")?.textConte
 await page.keyboard.press("Escape");
 await page.waitForSelector(".carousel-name");
 await page.keyboard.press("Enter");
-await page.waitForFunction(() => window.__moodwave.player.state === "playing", null, { timeout: 10000 });
+await page.waitForFunction(
+  () => window.__moodwave.player.state === "playing" && window.__moodwave.player.durationSec() > 0,
+  null,
+  { timeout: 10000 },
+);
 
 const snap = () =>
   page.evaluate(() => ({

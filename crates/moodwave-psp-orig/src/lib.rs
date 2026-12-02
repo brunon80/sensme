@@ -1,0 +1,438 @@
+//! Adapter around the frozen PSP SensMe engine (`sensme-orig`) — Phase 16.
+//!
+//! This crate is the single production classification path. It owns:
+//!   * the PCM contract (interleaved i16 at the original rate/channels),
+//!   * the native input chain + `Session` feeding, capped at the PSP analysis
+//!     window (969 output chunks, D-8),
+//!   * the gate-block fallback with the **corrected DB-column-bit** layout (D-9),
+//!   * the PSP-category → Moodwave core-channel mapping (fixes the legacy
+//!     category-ID-bit mis-mapping).
+//!
+//! It depends only on the frozen `sensme-orig` crate and never exposes engine
+//! internals (`Session.mem`, debug setters, tables) across its boundary.
+//!
+//! Provenance tags (frozen API contract): **[N]** native-proven, **[V]**
+//! validated vs captures, **[I]** inferred, **[U]** unvalidated.
+
+use sensme_orig::tables::SLOT_CAT;
+use sensme_orig::{CATEGORY_TO_BIT, NativeChain, Session};
+
+/// Engine version pin recorded on every analysis (`algorithm_version` /
+/// `weights_version`). Bump only on a re-vendor of a new frozen release.
+pub const PSP_ENGINE_VERSION: &str = "psp-orig-0.1.0-frozen";
+
+/// The PSP analysis window: the native app analyzed exactly 969 output chunks
+/// (~45 s @ 22050 Hz) in every capture. The adapter feeds at most this many
+/// chunks to the `Session` (D-8).
+pub const MAX_CHUNKS: usize = 969;
+
+/// Words per session chunk (1024 Q14 words @ 22050 Hz).
+const CHUNK_WORDS: usize = 1024;
+/// The engine's internal sample rate after the native input chain.
+const ENGINE_RATE: u64 = 22_050;
+
+/// PSP category names in `CATEGORY_NAMES` order (category-ID order, 0..12).
+/// Exposed for diagnostics only; the mask itself is DB-column bits.
+pub const PSP_CATEGORY_NAMES: [&str; 13] = [
+    "jazz", "midnight", "morning", "night", "daytime", "active", "slow", "happy", "rock", "twilight",
+    "sad", "ballad", "dance",
+];
+
+/// PSP category index (0..12, `PSP_CATEGORY_NAMES` order) → index into
+/// `moodwave_core::Channel::ALL`. This is the authoritative channel mapping.
+///
+/// core order: energetic, relax, upbeat, mellow, lounge, emotional, dance,
+/// extreme, morning, daytime, evening, night, midnight.
+pub const PSP_TO_CORE: [usize; 13] = [
+    4,  // jazz     → lounge
+    12, // midnight → midnight
+    8,  // morning  → morning
+    11, // night    → night
+    9,  // daytime  → daytime
+    0,  // active   → energetic
+    1,  // slow     → relax
+    2,  // happy    → upbeat
+    7,  // rock     → extreme
+    10, // twilight → evening
+    5,  // sad      → emotional
+    3,  // ballad   → mellow
+    6,  // dance    → dance
+];
+
+/// Interleaved i16 PCM at the original decoded rate and channel count — the
+/// engine's input contract (D-3). No downmix, no resample, no normalization is
+/// applied before the engine; the native input chain inside `sensme-orig` does
+/// the PSP-faithful downmix + resample.
+#[derive(Debug, Clone)]
+pub struct Pcm {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Interleaved samples: frame `i` channel `c` is `samples[i * channels + c]`.
+    pub samples: Vec<i16>,
+}
+
+/// Typed errors for inputs the frozen engine cannot faithfully process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PspError {
+    /// Sample rate outside the native set {22050, 32000, 44100, 48000}. The
+    /// engine returns 0 for these; production rejects instead (D-10).
+    UnsupportedRate(u32),
+    /// Channel count other than 1 (mono) or 2 (stereo).
+    UnsupportedChannels(u16),
+    /// The native input chain rejected the input (defensive; rate is gated first).
+    ChainRejected,
+}
+
+impl core::fmt::Display for PspError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            PspError::UnsupportedRate(r) => write!(
+                f,
+                "unsupported sample rate {r} Hz (native engine accepts 22050/32000/44100/48000)"
+            ),
+            PspError::UnsupportedChannels(c) => {
+                write!(f, "unsupported channel count {c} (mono or stereo only)")
+            }
+            PspError::ChainRejected => write!(f, "native input chain rejected the PCM"),
+        }
+    }
+}
+
+impl std::error::Error for PspError {}
+
+/// Full result of one PSP-faithful analysis.
+#[derive(Debug, Clone)]
+pub struct PspOutcome {
+    /// Final DB-column-bit mask (engine mask, or the fallback if applied).
+    pub mask: u32,
+    /// Faithful engine mask before any fallback (0 when the gate blocks).
+    pub engine_mask: u32,
+    /// True when the gate blocked and the product fallback supplied a channel.
+    pub fallback_applied: bool,
+    /// Category IDs from `record_query(2)` (IDs 0..4).
+    pub kind2: Vec<i32>,
+    /// Category IDs from `record_query(3)` (IDs 5..12).
+    pub kind3: Vec<i32>,
+    /// 20 accumulated classifier pair scores.
+    pub pairs: [i64; 20],
+    /// Classifier run counter.
+    pub runs: i32,
+    /// Chunk counter inside the session.
+    pub chunks: i32,
+    /// Output chunks actually fed to the session (≤ `MAX_CHUNKS`).
+    pub fed_chunks: usize,
+    /// Duration of the analyzed window in milliseconds.
+    pub window_ms: u64,
+    /// Channel count the analysis ran on (1 or 2).
+    pub analysis_channels: u16,
+    /// GAP-6: mono path is implemented but NOT_EXERCISED against a native
+    /// capture; mono results are flagged unverified.
+    pub mono_unverified: bool,
+}
+
+/// Gate-block fallback (D-9): same selection heuristic as the legacy
+/// `fallback_mask` (argmin over pair slots with a real category), but emits a
+/// **DB-column bit** via `CATEGORY_TO_BIT` instead of `1 << category_id`.
+///
+/// This is a product heuristic, not native behavior — the real PSP leaves a
+/// gate-blocked track with no channel. Callers must flag it (`fallback_applied`).
+fn fallback_mask_db(pairs: &[i64; 20]) -> u32 {
+    let mut best: Option<(i64, usize)> = None;
+    for s in 0..20 {
+        let cat = SLOT_CAT[s];
+        if cat < 0 {
+            continue;
+        }
+        let v = pairs[s];
+        if best.map_or(true, |(bv, _)| v < bv) {
+            best = Some((v, cat as usize));
+        }
+    }
+    best.map_or(0, |(_, c)| CATEGORY_TO_BIT[c])
+}
+
+/// Map a DB-column-bit mask to 13 core-channel scores (1.0 = member, 0.0 = not).
+///
+/// Reads the mask as **DB-column bits** (`CATEGORY_TO_BIT`), the layout the
+/// frozen `channel_mask()` and the corrected fallback both produce. This is the
+/// fix for the legacy `mask >> cat & 1` mis-mapping.
+pub fn channel_scores(mask: u32) -> [f32; 13] {
+    let mut scores = [0.0f32; 13];
+    for cat in 0..13 {
+        if mask & CATEGORY_TO_BIT[cat] != 0 {
+            scores[PSP_TO_CORE[cat]] = 1.0;
+        }
+    }
+    scores
+}
+
+/// Streaming handle that retains the `Session` + `NativeChain` so a caller can
+/// feed chunks in batches (progress/cancel) and finish. Streaming and whole-track
+/// results are bit-identical: both drive the same `Session`/`NativeChain` pair
+/// through the same capped loop (the frozen path is pure integer arithmetic).
+pub struct PspStream {
+    chain: NativeChain,
+    session: Session,
+    fed: usize,
+    exhausted: bool,
+    channels: u16,
+    mono_unverified: bool,
+}
+
+impl PspStream {
+    /// Create a stream, gating rate/channels. Does not feed any chunks yet.
+    pub fn new(pcm: &Pcm) -> Result<Self, PspError> {
+        if sensme_orig::native_rate_index(pcm.sample_rate).is_none() {
+            return Err(PspError::UnsupportedRate(pcm.sample_rate));
+        }
+        if pcm.channels != 1 && pcm.channels != 2 {
+            return Err(PspError::UnsupportedChannels(pcm.channels));
+        }
+        let chain = NativeChain::new(&pcm.samples, pcm.sample_rate, pcm.channels as u32)
+            .ok_or(PspError::ChainRejected)?;
+        Ok(Self {
+            chain,
+            session: Session::configured(),
+            fed: 0,
+            exhausted: false,
+            channels: pcm.channels,
+            mono_unverified: pcm.channels == 1,
+        })
+    }
+
+    /// Feed up to `n` more chunks (bounded by `MAX_CHUNKS` and the chain end).
+    /// Returns the number actually fed.
+    pub fn push(&mut self, n: usize) -> usize {
+        let mut done = 0;
+        while done < n && self.fed < MAX_CHUNKS {
+            match self.chain.next_chunk() {
+                Some(c) => {
+                    self.session.push_chunk_native(&c);
+                    self.fed += 1;
+                    done += 1;
+                }
+                None => {
+                    self.exhausted = true;
+                    break;
+                }
+            }
+        }
+        done
+    }
+
+    /// True when the window is full or the chain is exhausted.
+    pub fn is_done(&self) -> bool {
+        self.fed >= MAX_CHUNKS || self.exhausted
+    }
+
+    /// Chunks fed so far.
+    pub fn fed_chunks(&self) -> usize {
+        self.fed
+    }
+
+    /// Finish: run the record-open backfill, read the mask/queries/diagnostics,
+    /// and apply the gate-block fallback if the engine mask is empty.
+    pub fn finish(self) -> PspOutcome {
+        let Self {
+            mut session,
+            fed,
+            channels,
+            mono_unverified,
+            ..
+        } = self;
+        session.record_open_backfill();
+        let engine_mask = session.channel_mask();
+        let kind2 = session.record_query(2);
+        let kind3 = session.record_query(3);
+        let pairs = session.debug_pairs();
+        let (_p, runs, chunks) = session.debug_state();
+
+        let (mask, fallback_applied) = if engine_mask == 0 {
+            (fallback_mask_db(&pairs), true)
+        } else {
+            (engine_mask, false)
+        };
+
+        PspOutcome {
+            mask,
+            engine_mask,
+            fallback_applied,
+            kind2,
+            kind3,
+            pairs,
+            runs,
+            chunks,
+            fed_chunks: fed,
+            window_ms: (fed as u64 * CHUNK_WORDS as u64 * 1000) / ENGINE_RATE,
+            analysis_channels: channels,
+            mono_unverified,
+        }
+    }
+}
+
+/// Analyze a whole track through the frozen engine (default path, D-4).
+///
+/// Equivalent to a `PspStream` fed to completion; bit-identical by construction.
+pub fn analyze_pcm(pcm: &Pcm) -> Result<PspOutcome, PspError> {
+    let mut stream = PspStream::new(pcm)?;
+    stream.push(usize::MAX);
+    Ok(stream.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine_stereo(rate: u32, seconds: usize) -> Pcm {
+        let n = (rate as usize) * seconds;
+        let mut samples = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let v = (8000.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / rate as f64).sin())
+                as i16;
+            samples.push(v);
+            samples.push(-v);
+        }
+        Pcm {
+            sample_rate: rate,
+            channels: 2,
+            samples,
+        }
+    }
+
+    #[test]
+    fn channel_scores_reads_db_column_bits() {
+        // jazz(0) + morning(2) + active(5) → DB bits 0x400|0x001|0x020.
+        let mask = sensme_orig::categories_to_mask(&[0, 2], &[5]);
+        assert_eq!(mask, 0x400 | 0x001 | 0x020);
+        let s = channel_scores(mask);
+        // lounge(4), morning(8), energetic(0) set; everything else clear.
+        assert_eq!(s[4], 1.0);
+        assert_eq!(s[8], 1.0);
+        assert_eq!(s[0], 1.0);
+        let set: Vec<usize> = (0..13).filter(|i| s[*i] >= 0.5).collect();
+        assert_eq!(set, vec![0, 4, 8]);
+    }
+
+    #[test]
+    fn channel_scores_empty_mask_is_all_zero() {
+        let s = channel_scores(0);
+        assert!(s.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn fallback_emits_db_bit_not_category_bit() {
+        // Make slot 0 (SLOT_CAT[0] = 4 = daytime) the argmin → DB bit 0x002.
+        let mut pairs = [1000i64; 20];
+        pairs[0] = -5000;
+        let m = fallback_mask_db(&pairs);
+        assert_eq!(m, CATEGORY_TO_BIT[4]); // daytime DB bit
+        assert_eq!(m, 0x002);
+        assert_ne!(m, 1 << 4); // NOT the category-ID-bit layout
+    }
+
+    #[test]
+    fn rate_gate_rejects_unsupported() {
+        let pcm = Pcm {
+            sample_rate: 16_000,
+            channels: 2,
+            samples: vec![0; 4096],
+        };
+        assert_eq!(
+            PspStream::new(&pcm).err(),
+            Some(PspError::UnsupportedRate(16_000))
+        );
+    }
+
+    #[test]
+    fn channel_gate_rejects_three_channels() {
+        let pcm = Pcm {
+            sample_rate: 44_100,
+            channels: 3,
+            samples: vec![0; 4096],
+        };
+        assert_eq!(
+            PspStream::new(&pcm).err(),
+            Some(PspError::UnsupportedChannels(3))
+        );
+    }
+
+    #[test]
+    fn short_clip_matches_analyze_native() {
+        // A clip shorter than the window: the adapter feeds every full chunk,
+        // so its engine mask must equal the frozen analyze_native exactly.
+        let pcm = sine_stereo(44_100, 2);
+        let out = analyze_pcm(&pcm).unwrap();
+        let want = sensme_orig::analyze_native(&pcm.samples, pcm.sample_rate, pcm.channels as u32);
+        assert_eq!(out.engine_mask, want);
+        assert!(out.fed_chunks < MAX_CHUNKS);
+    }
+
+    #[test]
+    fn streaming_equals_whole_track() {
+        let pcm = sine_stereo(44_100, 3);
+        let whole = analyze_pcm(&pcm).unwrap();
+
+        let mut st = PspStream::new(&pcm).unwrap();
+        while !st.is_done() {
+            st.push(7); // arbitrary batch size
+        }
+        let streamed = st.finish();
+
+        assert_eq!(whole.mask, streamed.mask);
+        assert_eq!(whole.engine_mask, streamed.engine_mask);
+        assert_eq!(whole.pairs, streamed.pairs);
+        assert_eq!(whole.runs, streamed.runs);
+        assert_eq!(whole.chunks, streamed.chunks);
+        assert_eq!(whole.fed_chunks, streamed.fed_chunks);
+    }
+
+    #[test]
+    fn window_caps_at_max_chunks() {
+        // ~60 s at 44100 → far more than 969 output chunks; feeding must cap.
+        let pcm = sine_stereo(44_100, 60);
+        let out = analyze_pcm(&pcm).unwrap();
+        assert_eq!(out.fed_chunks, MAX_CHUNKS);
+    }
+
+    // --- exhaustive mask-mapping gate (the latent-bug fix) -----------------
+
+    #[test]
+    fn every_single_db_bit_maps_to_its_core_channel() {
+        for cat in 0..13 {
+            let mask = CATEGORY_TO_BIT[cat];
+            let s = channel_scores(mask);
+            let set: Vec<usize> = (0..13).filter(|i| s[*i] >= 0.5).collect();
+            assert_eq!(set, vec![PSP_TO_CORE[cat]], "category {cat} ({}) mis-mapped", PSP_CATEGORY_NAMES[cat]);
+        }
+    }
+
+    #[test]
+    fn full_mask_sets_all_thirteen_core_channels() {
+        let all_db: u32 = CATEGORY_TO_BIT.iter().fold(0, |m, b| m | b);
+        let s = channel_scores(all_db);
+        assert_eq!((0..13).filter(|i| s[*i] >= 0.5).count(), 13);
+    }
+
+    #[test]
+    fn unknown_high_bits_are_ignored() {
+        // Bits above the 13 DB columns (bit 13 and up) must not create phantom
+        // channels. (Bit 12 = 0x1000 is rock's real DB bit, so it is excluded.)
+        let s = channel_scores(0xFFFF_E000);
+        assert!(s.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn category_ids_round_trip_through_scores() {
+        // kind2 (0..4) + kind3 (5..12) → mask → scores must equal mapping the
+        // category IDs directly through PSP_TO_CORE.
+        let kind2: Vec<i32> = vec![0, 2, 4];
+        let kind3: Vec<i32> = vec![5, 8, 11];
+        let mask = sensme_orig::categories_to_mask(&kind2, &kind3);
+        let s = channel_scores(mask);
+        let mut expect = [0.0f32; 13];
+        for id in kind2.iter().chain(kind3.iter()) {
+            expect[PSP_TO_CORE[*id as usize]] = 1.0;
+        }
+        assert_eq!(s, expect);
+    }
+}

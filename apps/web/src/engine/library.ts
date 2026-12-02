@@ -7,7 +7,12 @@ import type { LibraryRecord } from "./types";
 const DB_NAME = "moodwave";
 const TRACKS = "tracks";
 const AUDIO = "audio";
-const DB_VERSION = 1;
+const META = "meta";
+// v2 (Phase 16): adds the additive `meta` store that records the analysis
+// engine fingerprint so the app can detect a stale library and reprocess it
+// with the frozen PSP engine. The v1 `tracks`/`audio` stores are untouched —
+// the migration never drops data (AGENTS §2, ADR-016).
+const DB_VERSION = 2;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -22,6 +27,12 @@ export function openDb(): Promise<IDBDatabase> {
         }
         if (!db.objectStoreNames.contains(AUDIO)) {
           db.createObjectStore(AUDIO);
+        }
+        // Additive: a v1 database gains this store on upgrade; a fresh one
+        // creates it empty. Existing records are left in place for the
+        // boot-time engine-migration reprocess.
+        if (!db.objectStoreNames.contains(META)) {
+          db.createObjectStore(META, { keyPath: "key" });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -77,4 +88,29 @@ export async function clearLibrary(): Promise<void> {
 
 export async function countRecords(): Promise<number> {
   return tx<number>(TRACKS, "readonly", (s) => s.count() as IDBRequest<number>);
+}
+
+// --- engine fingerprint (Phase 16 additive migration) ---------------------
+//
+// The `meta` store holds one row: the composite fingerprint of the analysis
+// engine that produced the current library. On boot the app compares it to the
+// live engine's fingerprint; a mismatch (or a missing row, i.e. a pre-v2
+// library) means the stored classifications were produced by a different
+// engine and must be reprocessed via `rebuildLibrary()`.
+
+const ENGINE_FP_KEY = "engineFingerprint";
+
+/** Fingerprint of the engine that last (re)built this library, or null when
+ * the library predates the fingerprint (a v1 database). */
+export function getEngineFingerprint(): Promise<string | null> {
+  return tx<{ key: string; value: string } | undefined>(
+    META,
+    "readonly",
+    (s) => s.get(ENGINE_FP_KEY) as IDBRequest<{ key: string; value: string } | undefined>,
+  ).then((row) => row?.value ?? null);
+}
+
+/** Record the engine fingerprint that produced the current library. */
+export function setEngineFingerprint(value: string): Promise<unknown> {
+  return tx(META, "readwrite", (s) => s.put({ key: ENGINE_FP_KEY, value }));
 }

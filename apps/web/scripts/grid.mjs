@@ -20,9 +20,9 @@ page.on("pageerror", (e) => {
 // Fresh library: one tone track (the grid shows every entry; empty counts
 // only dim, never hide).
 await page.goto(URL, { waitUntil: "load" });
-await page.waitForFunction(() => !!window.__moodwave?.engine.contract()?.algorithmVersion, null, { timeout: 20000 });
+await page.waitForFunction(() => !!window.__moodwave?.engine.contract()?.pspAlgorithmVersion, null, { timeout: 20000 });
 await page.evaluate(async () => {
-  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave", 1); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave"); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
   for (const s of ["tracks", "audio"]) await new Promise((res, rej) => { const t = db.transaction(s, "readwrite"); t.objectStore(s).clear(); t.oncomplete = res; t.onerror = () => rej(t.error); });
   localStorage.setItem("moodwave.settings", JSON.stringify({ showClock: true, showCaptions: true, dynamicNormalizer: true, allDayChannels: false }));
 });
@@ -34,7 +34,7 @@ await page.evaluate(async () => {
 // classifier order is energetic..midnight, morning at index 8) so the
 // boot-entrypoint check below is deterministic.
 await page.evaluate(async () => {
-  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave", 1); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave"); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
   const rec = await new Promise((res, rej) => { const t = db.transaction("tracks", "readonly"); const r = t.objectStore("tracks").getAll(); r.onsuccess = () => res(r.result[0]); r.onerror = () => rej(r.error); });
   rec.classification.channels.scores = rec.classification.channels.scores.map((s, i) => (i === 8 ? 1 : Math.min(s, 0.4)));
   const t = db.transaction("tracks", "readwrite");

@@ -11,8 +11,8 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 moodwave-audio.workspace = true
-moodwave-classify.workspace = true
 moodwave-core.workspace = true
+moodwave-psp-orig.workspace = true
 thiserror.workspace = true
 uniffi.workspace = true
 

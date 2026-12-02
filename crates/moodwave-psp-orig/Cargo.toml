@@ -1,0 +1,10 @@
+[package]
+name = "moodwave-psp-orig"
+description = "Adapter around the frozen PSP SensMe engine (sensme-orig): PCM contract, native input chain, windowing, mask mapping (ADR-016, Phase 16)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sensme-orig = { workspace = true }

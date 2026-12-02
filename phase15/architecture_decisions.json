@@ -1,0 +1,128 @@
+{
+  "phase": "15",
+  "kind": "architecture_decisions",
+  "generated_utc": "2026-12-02T18:16:34Z",
+  "status_legend": {
+    "recommended": "Phase 15 recommendation, awaiting Phase 16 authorization",
+    "open": "requires product/architecture decision before or during Phase 16"
+  },
+  "decisions": [
+    {
+      "id": "D-1",
+      "title": "Engine source of truth: vendor the frozen production inventory",
+      "status": "recommended",
+      "decision": "Copy the five Phase-14 production files verbatim into crates/sensme-orig in the app workspace; pin sha256 hashes with a build-time integrity test; frozen repo remains authoritative and untouched.",
+      "alternatives_rejected": [
+        "cross-repo path dependency (breaks CI/portability; frozen repo is not a git repo)",
+        "continue with moodwave-psp (older, non-bit-exact port)",
+        "fork frozen crate with fixes (violates freeze)"
+      ]
+    },
+    {
+      "id": "D-2",
+      "title": "WASM boundary: wasm-bindgen transport with explicit wrapper API",
+      "status": "recommended",
+      "decision": "New pure-Rust adapter crate moodwave-psp-orig (PCM contract, rate/channel gate, typed errors, category-ID mapping, streaming + whole-track forms); moodwave-wasm re-exposes psp_analyze_and_classify with an unchanged JS signature. Session.mem and debug/set internals never cross the boundary.",
+      "alternatives_rejected": [
+        "explicit C ABI (manual memory, no type safety, wrapper crate needed anyway)",
+        "hand-rolled custom JS glue (second toolchain pattern, higher maintenance)"
+      ]
+    },
+    {
+      "id": "D-3",
+      "title": "PCM contract: original-rate interleaved i16, no pre-processing",
+      "status": "recommended",
+      "decision": "New symphonia decode entry returns interleaved i16 at the original decoded rate and channel count. No downmix, no resample, no normalization on the analysis path. Stereo preferred (validated); mono flagged GAP-6. Double resampling structurally impossible on this path.",
+      "alternatives_rejected": [
+        "reuse load_mono_bytes (pre-downmix + rubato resample violates the frozen contract)",
+        "Web Audio decodeAudioData (browser-dependent resampling/codecs)",
+        "WebCodecs (browser codec gaps; no analysis-side benefit since engine needs whole-track PCM)",
+        "OS decoders (per-platform PCM divergence violates determinism)"
+      ]
+    },
+    {
+      "id": "D-4",
+      "title": "Streaming exposure: whole-track default, chunk-batched streaming for progress/yield",
+      "status": "recommended",
+      "decision": "Expose both analyze_pcm (whole-track) and PspStream (opaque handle, push_chunks batches, finish). Streaming and whole-track results are bit-identical (frozen determinism). Decode side is always whole-track (NativeChain requires full PCM); only Session feeding is chunked.",
+      "alternatives_rejected": ["whole-track only (blocks worker event loop, no progress)", "decoder-incremental feeding (not supported by frozen public API)"]
+    },
+    {
+      "id": "D-5",
+      "title": "Mask mapping: category IDs via record_query, DB-bit layout preserved verbatim in storage",
+      "status": "recommended",
+      "decision": "Store the frozen DB-column-bit mask verbatim in the v2 feature vector; derive app channel scores from record_query(2/3) category IDs via PSP_TO_CORE. Fixes the current category-ID-vs-DB-bit mismatch in moodwave-wasm::psp_classification by construction.",
+      "alternatives_rejected": ["keep mask >> cat & 1 interpretation (mis-maps native masks)"]
+    },
+    {
+      "id": "D-6",
+      "title": "Version pin and re-analysis",
+      "status": "recommended",
+      "decision": "algorithm_version/weights_version pin becomes 'psp-orig-0.1.0-frozen'; boot-time comparison + rebuildLibrary() re-analyzes old psp-1.0.0 records (old vectors not re-mappable: different DSP). IndexedDB bumped to version 2 with additive optional fields; no new store/database.",
+      "alternatives_rejected": ["new classification database (current one suffices)", "silent in-place re-interpretation of old vectors (wrong: different engine)"]
+    },
+    {
+      "id": "D-7",
+      "title": "Worker model: single existing module worker, no SharedArrayBuffer",
+      "status": "recommended",
+      "decision": "Keep the existing worker; add progress/cancel messages; transferable ArrayBuffers optional; cancellation via generation token between chunk batches; one track at a time in v1.",
+      "alternatives_rejected": ["SharedArrayBuffer (unnecessary: no threads in engine; forces cross-origin isolation)", "parallel track workers in v1 (multiplies peak memory before measurements exist)"]
+    },
+    {
+      "id": "D-8",
+      "title": "Analysis window policy (whole track vs PSP-style ~45 s / 969-chunk window)",
+      "status": "open",
+      "decision": "Recommend PSP-style window (slice PCM before adapter; window constant recorded per analysis) for fidelity to native capture behavior; requires product confirmation.",
+      "evidence": "All native captures analyzed exactly 969 chunks (~45 s at 22050 Hz); frozen crate processes all PCM given; native app used a stored seek position not implemented in the frozen crate."
+    },
+    {
+      "id": "D-9",
+      "title": "Gate-blocked mask (0 with chunks>0): product fallback vs faithful empty",
+      "status": "open",
+      "decision": "Current app rule fallback_mask forces >=1 channel; native leaves mask empty. If kept, must use corrected bit layout and a new version pin. Requires product decision.",
+      "evidence": "moodwave-wasm/src/lib.rs:150-157 product rule comment; frozen contract: query_gate blocks query, mask stays 0."
+    },
+    {
+      "id": "D-10",
+      "title": "Unsupported sample rates (16/24 kHz MP3, 88.2/96 kHz FLAC)",
+      "status": "open",
+      "decision": "Recommend reject-with-typed-error in v1 (preserves bit-exact claim); host-resample to a supported rate is a possible later opt-in explicitly labeled non-faithful.",
+      "evidence": "native_rate_index returns None outside {22050,32000,44100,48000}; analyze_native returns 0."
+    },
+    {
+      "id": "D-11",
+      "title": "Mono input policy",
+      "status": "open",
+      "decision": "Accept mono through the engine (implemented) but label GAP-6 NOT_EXERCISED in the record and reports; no claim of validated mono behavior.",
+      "evidence": "COMPATIBILITY §4 GAP-6: game ignores mono MP3s; mono downmix branch never exercised by captures."
+    },
+    {
+      "id": "D-12",
+      "title": "f32->i16 conversion constant",
+      "status": "open",
+      "decision": "Pin clamp(round(f*32767)) in Phase 16 with a unit test; record decoder + conversion version per analysis; never change silently (version bump required).",
+      "evidence": "symphonia MP3/AAC decode yields f32; frozen engine expects i16 as produced by PSP HLE decoders; <=1 LSB policy difference."
+    },
+    {
+      "id": "D-13",
+      "title": "Loudness/normalizer measurement input",
+      "status": "open",
+      "decision": "Measure on the new interleaved PCM (measurement-only downmix); bump LOUDNESS_VERSION. Playback normalizer untouched otherwise.",
+      "evidence": "ADR-018 measurement currently runs on mono 44100 f32 decode; input changes with new decode path."
+    },
+    {
+      "id": "D-14",
+      "title": "moodwave-psp retirement",
+      "status": "open",
+      "decision": "After the frozen engine ships, moodwave-psp becomes legacy; keep behind the psp=false flag or delete in a follow-up phase. Not decided in Phase 15.",
+      "evidence": "moodwave-psp is an older independent port (FFT-512 model, no native input chain); frozen crate is the validated baseline."
+    },
+    {
+      "id": "D-15",
+      "title": "Decoder provenance disclosure",
+      "status": "recommended",
+      "decision": "All PSP-faithfulness claims in UI/reports are scoped to 'engine bit-exact on host-decoded PCM'; PPSSPP HLE capture provenance and the absence of Sony hardware decoder equivalence are stated wherever PSP comparison appears.",
+      "evidence": "SENSME_RELEASE_COMPATIBILITY.md §5."
+    }
+  ]
+}

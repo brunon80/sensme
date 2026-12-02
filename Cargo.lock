@@ -118,39 +118,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "audio-codec-algorithms"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1254ebf6529f3763c491acfb5ab6e960809e3c75a38584cc664f8c5667fb7107"
-
-[[package]]
-name = "audioadapter"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1292ef9edf681b7426ed089004b021a42896492f58bd0c909ad44e5faec9ac4"
-
-[[package]]
-name = "audioadapter-buffers"
-version = "5.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46289a81a3bfa26d0f8b2415f8ca9decde9a66308a150568af5c102381b3c8ce"
-dependencies = [
- "audioadapter",
- "audioadapter-sample",
- "num-traits",
-]
-
-[[package]]
-name = "audioadapter-sample"
-version = "5.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5258faecf4edbe35ec483bda9b1f7438e6b391891819269c6b5461aeaa0e8d7d"
-dependencies = [
- "audio-codec-algorithms",
- "num-traits",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -591,34 +558,9 @@ dependencies = [
 name = "moodwave-audio"
 version = "0.1.0"
 dependencies = [
- "moodwave-core",
- "moodwave-psp",
- "rubato",
- "rustfft",
+ "moodwave-psp-orig",
  "serde",
- "serde_json",
  "symphonia",
- "thiserror",
-]
-
-[[package]]
-name = "moodwave-bench"
-version = "0.1.0"
-dependencies = [
- "moodwave-audio",
- "moodwave-classify",
- "moodwave-core",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "moodwave-classify"
-version = "0.1.0"
-dependencies = [
- "moodwave-core",
- "serde",
  "thiserror",
 ]
 
@@ -629,10 +571,8 @@ dependencies = [
  "anyhow",
  "clap",
  "moodwave-audio",
- "moodwave-bench",
- "moodwave-classify",
  "moodwave-core",
- "moodwave-psp",
+ "moodwave-psp-orig",
  "serde_json",
 ]
 
@@ -653,17 +593,17 @@ name = "moodwave-ffi"
 version = "0.1.0"
 dependencies = [
  "moodwave-audio",
- "moodwave-classify",
  "moodwave-core",
+ "moodwave-psp-orig",
  "thiserror",
  "uniffi",
 ]
 
 [[package]]
-name = "moodwave-psp"
+name = "moodwave-psp-orig"
 version = "0.1.0"
 dependencies = [
- "libm",
+ "sensme-orig",
 ]
 
 [[package]]
@@ -672,9 +612,8 @@ version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
  "moodwave-audio",
- "moodwave-classify",
  "moodwave-core",
- "moodwave-psp",
+ "moodwave-psp-orig",
  "serde",
  "serde-wasm-bindgen",
  "wasm-bindgen",
@@ -802,15 +741,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
-name = "realfft"
-version = "3.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
-dependencies = [
- "rustfft",
-]
-
-[[package]]
 name = "regex-lite"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -823,22 +753,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
  "thiserror",
-]
-
-[[package]]
-name = "rubato"
-version = "5.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b4da228e06632d025557f798114057cf27a4c6a71d40024c84d6db82fa5ef4a"
-dependencies = [
- "audioadapter",
- "audioadapter-buffers",
- "num-complex",
- "num-integer",
- "num-traits",
- "realfft",
- "visibility",
- "windowfunctions",
 ]
 
 [[package]]
@@ -923,6 +837,13 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 dependencies = [
  "serde",
  "serde_core",
+]
+
+[[package]]
+name = "sensme-orig"
+version = "0.1.0"
+dependencies = [
+ "libm",
 ]
 
 [[package]]
@@ -1541,17 +1462,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
-name = "visibility"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d674d135b4a8c1d7e813e2f8d1c9a58308aee4a680323066025e53132218bd91"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "wasm-bindgen"
 version = "0.2.130"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1611,15 +1521,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
  "windows-sys",
-]
-
-[[package]]
-name = "windowfunctions"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90628d739333b7c5d2ee0b70210b97b8cddc38440c682c96fd9e2c24c2db5f3a"
-dependencies = [
- "num-traits",
 ]
 
 [[package]]

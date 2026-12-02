@@ -11,8 +11,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Version of the loudness measurement + gain mapping. Bump on any semantic
-/// change (ADR-012 discipline).
-pub const LOUDNESS_VERSION: u32 = 1;
+/// change (ADR-012 discipline). v2: measured on the original-rate interleaved
+/// PCM via a measurement-only downmix (Phase 16), not the legacy 44.1 kHz
+/// resampled mono.
+pub const LOUDNESS_VERSION: u32 = 2;
 
 /// Target RMS the normalizer steers every track toward (normalized amplitude,
 /// −1..=1). ≈ −20 dBFS: a comfortable pop/rock-era average loudness without

@@ -21,7 +21,7 @@ interface Props {
   onEnrich: () => void;
   onWipe: () => void;
   onImport: () => void;
-  meta: { algorithmVersion: string; featureVectorVersion: number; axisWeightsVersion: string; channelWeightsVersion: string; pspAlgorithmVersion?: string } | null;
+  meta: { pspAlgorithmVersion: string; pcmConversionVersion: string; loudnessVersion: number } | null;
   onClose: () => void;
 }
 
@@ -98,8 +98,8 @@ export function Options({ settings, onSettings, onClearFavourites, onClearBlocke
             for that purpose is legal. No Sony code, assets, or services are
             used.
             <br />
-            algorithm {meta?.pspAlgorithmVersion ?? meta?.algorithmVersion} · features v{meta?.featureVectorVersion} ·
-            weights {meta?.axisWeightsVersion}
+            engine {meta?.pspAlgorithmVersion} · pcm {meta?.pcmConversionVersion} ·
+            loudness v{meta?.loudnessVersion}
             {item("Back", () => setPage("root"))}
           </div>
         )}

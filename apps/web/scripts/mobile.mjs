@@ -35,7 +35,7 @@ async function swipe(x1, y1, x2, y2) {
 }
 
 await page.goto(URL, { waitUntil: "load" });
-await page.waitForFunction(() => !!window.__moodwave?.engine.contract()?.algorithmVersion, null, { timeout: 20000 });
+await page.waitForFunction(() => !!window.__moodwave?.engine.contract()?.pspAlgorithmVersion, null, { timeout: 20000 });
 
 // 1. Portrait on a touch device: the rotate overlay covers the scene.
 if (await page.locator(".rotate-hint").isVisible()) ok("portrait: rotate overlay visible");
@@ -48,7 +48,7 @@ else fail(`manifest orientation is ${JSON.stringify(manifest.orientation)}`);
 
 // Fresh library with three same-tone tracks (one channel queue, distinct titles).
 await page.evaluate(async () => {
-  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave", 1); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const db = await new Promise((res, rej) => { const q = indexedDB.open("moodwave"); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
   for (const s of ["tracks", "audio"]) await new Promise((res, rej) => { const t = db.transaction(s, "readwrite"); t.objectStore(s).clear(); t.oncomplete = res; t.onerror = () => rej(t.error); });
 });
 await page.evaluate(async () => {

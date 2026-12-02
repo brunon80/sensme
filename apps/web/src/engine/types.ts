@@ -5,16 +5,21 @@ import type { Channel } from "../../../../contracts/generated/Channel";
 
 export type { FeatureVector, Classification, Channel };
 
-/** Shape of `contract_meta()` from moodwave-wasm. */
+/** Shape of `contract_meta()` from moodwave-wasm (Phase 16: PSP engine only). */
 export interface ContractMeta {
-  algorithmVersion: string;
-  featureVectorVersion: number;
-  axisWeightsVersion: string;
-  channelWeightsVersion: string;
   pspAlgorithmVersion: string;
-  featureNames: string[];
-  toneAxes: string[];
+  pcmConversionVersion: string;
+  loudnessVersion: number;
   channels: string[];
+}
+
+/** Composite fingerprint of every analysis-affecting engine version. Stored in
+ * IndexedDB and compared on boot: a change means stored classifications are
+ * stale and the library must be reprocessed with the current engine (Phase 16).
+ * The PSP channel mapping is baked into `pspAlgorithmVersion` (a re-vendor of
+ * the frozen engine bumps it), so it is covered transitively. */
+export function engineFingerprint(m: ContractMeta): string {
+  return `${m.pspAlgorithmVersion}|${m.pcmConversionVersion}|loud${m.loudnessVersion}`;
 }
 
 /** One library record persisted in IndexedDB (ADR-016). Audio bytes live

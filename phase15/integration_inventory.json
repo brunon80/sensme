@@ -1,0 +1,127 @@
+{
+  "phase": "15",
+  "kind": "integration_inventory",
+  "generated_utc": "2026-12-02T18:16:34Z",
+  "main_application": {
+    "path": "/home/bruno/projects/sensme",
+    "git": true,
+    "branch": "main",
+    "head": "40ac279",
+    "commits": 106,
+    "workspaces": { "pnpm": ["apps/*", "contracts/*"], "cargo": ["crates/*"] },
+    "key_versions": {
+      "react": "18.3.1", "three": "0.187.0", "typescript": "5.7.2", "vite": "6.0.5",
+      "music-metadata": "11.0.0", "symphonia": "0.6", "rusqlite": "0.43",
+      "rustfft": "6", "rubato": "5", "wasm-bindgen": "0.2", "uniffi": "0.32", "ts-rs": "12",
+      "rust_edition": "2021", "rust_version": "1.89", "pnpm": "11.20.0", "node": ">=22"
+    },
+    "crates": {
+      "moodwave-core": "implemented (models, SQLite storage, lofty scan)",
+      "moodwave-audio": "implemented (symphonia decode, rubato resample, rustfft STFT, 30-dim features v1, loudness ADR-018)",
+      "moodwave-classify": "implemented (12 tone axes, 13 channels, weights v0/v1)",
+      "moodwave-psp": "implemented (older independent PSP port; superseded by frozen engine)",
+      "moodwave-wasm": "implemented (wasm-bindgen cdylib; psp_analyze_and_classify default)",
+      "moodwave-ffi": "implemented (UniFFI Kotlin/Swift)",
+      "moodwave-cli": "implemented (analyze/classify/scan/export/psp-analyze/bench/generate/tune)",
+      "moodwave-bench": "implemented (datasets, metrics, calibration)"
+    },
+    "web_shell": {
+      "path": "apps/web",
+      "screens": ["boot", "empty", "carousel", "nowplaying"],
+      "import": "File System Access API showDirectoryPicker + webkitdirectory fallback",
+      "extensions": ["mp3", "flac", "ogg", "oga", "m4a", "mp4", "wav", "aac"],
+      "analysis": "module worker -> moodwave-wasm psp_analyze_and_classify(label, bytes) [default psp=true]",
+      "decode_analysis": "symphonia -> interleaved f32 @ original rate -> mono downmix -> rubato 44100 -> moodwave_psp::analyze_f32 (VIOLATES frozen PCM contract; to be replaced)",
+      "decode_playback": "HTMLAudioElement + Blob URL (browser-native, unchanged)",
+      "persistence": "IndexedDB 'moodwave' v1: stores tracks (LibraryRecord) + audio (raw bytes)",
+      "metadata": "music-metadata parseBlob; MusicBrainz/CoverArt enrichment (ADR-019)",
+      "pwa": "hand-written sw.js (moodwave-v5) + manifest.webmanifest (standalone, landscape)",
+      "wasm_delivery": "wasm-pack --target web -> crates/moodwave-wasm/pkg -> file: dep -> worker ?url import"
+    },
+    "ui_consumers_of_classification": [
+      "apps/web/src/engine/types.ts memberChannels/topChannel (score >= 0.5)",
+      "apps/web/src/ui/channels.ts entryTracks/membershipDots",
+      "apps/web/src/ui/Carousel.tsx",
+      "apps/web/src/ui/NowPlaying.tsx",
+      "apps/web/src/ui/Scene.tsx + scene3d.ts + cards3d.ts (Three.js)"
+    ]
+  },
+  "frozen_rust_repository": {
+    "path": "/home/bruno/projects/decomps/sensme_channels",
+    "git": false,
+    "release_id": "sensme-orig-0.1.0-phase14-frozen",
+    "status": "FROZEN",
+    "rejected_candidate": {
+      "path": "/home/bruno/projects/sensme_channels/sensme-orig",
+      "reason": "stale partial copy: only src/lib.rs, differs from frozen lib.rs, no Cargo.toml/tables/tests/release artifacts"
+    },
+    "production_inventory": [
+      "sensme-orig/src/lib.rs",
+      "sensme-orig/src/tables.rs",
+      "sensme-orig/src/tables_resample.rs",
+      "sensme-orig/Cargo.toml",
+      "sensme-orig/Cargo.lock"
+    ],
+    "public_api_verified": {
+      "entry_points": ["analyze_native(pcm,&[i16],rate,channels)->u32", "analyze (host f64 path, NOT native)", "analyze_mono_22050", "Session::configured/push_chunk/push_chunk_native/record_open_backfill/record_query/channel_mask", "NativeChain::new/len/is_empty/next_chunk"],
+      "pcm_contract": { "sample": "i16 signed", "channels": "1 or 2 interleaved", "rates": [22050, 32000, 44100, 48000], "chunk": "full 1024-word Q14; partial tail dropped (native parity, no padding)", "state": "Session.mem Vec<i32> 5320 ints (~21KB) + NativeChain word stream retained across calls", "whole_track_required": "NativeChain::new/native_input_chain take entire track PCM; no incremental public resampler feed", "output": "u32 13-bit mask, DB column bit layout (bit0 morning, bit1 daytime, bit2 twilight, bit3 night, bit4 midnight, bit5 active, bit6 slow, bit7 sad, bit8 happy, bit9 ballad, bit10 jazz, bit11 dance, bit12 rock)", "errors": "None/0/empty conventions; no error type; mask 0 ambiguous" },
+      "wasm_compile": "re-verified 2026-12-02: cargo build --release --target wasm32-unknown-unknown --lib rc=0; artifact rlib (not loadable); production hashes unchanged after build"
+    }
+  },
+  "repository_relationship": {
+    "separate_git_repos": false,
+    "note": "app is a git repo; frozen repo is not a git repo",
+    "cross_references": "none (grep sensme-orig in app: 0 hits; no path deps/submodules/symlinks)",
+    "rust_in_app": "app has its own independent Rust crates including older moodwave-psp PSP port"
+  },
+  "compatibility_findings": [
+    {
+      "id": "F-1",
+      "severity": "critical",
+      "finding": "Mask bit-layout mismatch: moodwave-wasm::psp_classification reads mask>>cat&1 (category-ID bits) while moodwave-psp::channel_mask and frozen channel_mask emit DB-column bits; moodwave-psp::fallback_mask emits 1<<cat (category bits). Native masks are mis-mapped to app channels today.",
+      "resolution_plan": "adapter maps record_query category IDs via PSP_TO_CORE; store DB-bit mask verbatim; new version pin forces re-analysis"
+    },
+    {
+      "id": "F-2",
+      "severity": "critical",
+      "finding": "Current analysis decode pre-downmixes to mono and rubato-resamples to 44100 before the engine: violates frozen contract (original-rate interleaved i16; validated path is stereo; mono is GAP-6 NOT_EXERCISED).",
+      "resolution_plan": "new PCM-preserving decode entry (D-3)"
+    },
+    {
+      "id": "F-3",
+      "severity": "major",
+      "finding": "moodwave-psp is a different, older implementation (FFT-512 model, no native input chain/resamplers, leading-silence heuristic) and is not the Phase-14 validated baseline.",
+      "resolution_plan": "replace engine behind unchanged JS signature; retire moodwave-psp (D-14 open)"
+    },
+    {
+      "id": "F-4",
+      "severity": "major",
+      "finding": "Native captures analyzed a fixed 969-chunk (~45 s) window with a stored seek; frozen crate analyzes all PCM given; app analyzes whole tracks.",
+      "resolution_plan": "open decision D-8"
+    },
+    {
+      "id": "F-5",
+      "severity": "moderate",
+      "finding": "Whole-track PCM buffering required by frozen public API: peak ~50-115 MB for a 3-min 44.1k stereo track (labeled estimate).",
+      "resolution_plan": "per-packet f32->i16 conversion; single-track worker; long-track policy (D-8/D-10)"
+    },
+    {
+      "id": "F-6",
+      "severity": "moderate",
+      "finding": "Host decoder PCM != PSP hardware decoder PCM (all captures PPSSPP HLE); MUSICDB ground truth supports final-classification comparison only.",
+      "resolution_plan": "provenance disclosure policy D-15"
+    },
+    {
+      "id": "F-7",
+      "severity": "minor",
+      "finding": "Frozen crate declares libm dependency unused in src; std::env::var debug logging present (compiles on wasm32, returns Err).",
+      "resolution_plan": "leave verbatim in vendored copy (freeze); optional cleanup only via new authorized phase"
+    }
+  ],
+  "channel_mapping": {
+    "category_names_order": ["jazz", "midnight", "morning", "night", "daytime", "active", "slow", "happy", "rock", "twilight", "sad", "ballad", "dance"],
+    "category_to_bit_db_layout": { "jazz": 10, "midnight": 4, "morning": 0, "night": 3, "daytime": 1, "active": 5, "slow": 6, "happy": 8, "rock": 12, "twilight": 2, "sad": 7, "ballad": 9, "dance": 11 },
+    "psp_to_core_app_mapping": { "jazz": "lounge", "midnight": "midnight", "morning": "morning", "night": "night", "daytime": "daytime", "active": "energetic", "slow": "relax", "happy": "upbeat", "rock": "extreme", "twilight": "evening", "sad": "emotional", "ballad": "mellow", "dance": "dance" },
+    "source": "crates/moodwave-wasm/src/lib.rs PSP_TO_CORE [4,12,8,11,9,0,1,2,7,10,5,3,6] + CATEGORY_TO_BIT tables (identical in moodwave-psp and frozen sensme-orig)"
+  }
+}

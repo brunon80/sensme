@@ -1,11 +1,11 @@
 // Analysis worker: hosts the moodwave-wasm core off the main thread so the
 // PSP-style UI stays at 60 fps while channels update (UI_SPEC §4).
-import init, { analyze_and_classify, psp_analyze_and_classify, contract_meta } from "moodwave-wasm";
+import init, { psp_analyze_and_classify, contract_meta } from "moodwave-wasm";
 import wasmUrl from "moodwave-wasm/moodwave_wasm_bg.wasm?url";
 
 type Req =
   | { type: "init" }
-  | { type: "analyze"; id: number; label: string; bytes: Uint8Array; psp?: boolean };
+  | { type: "analyze"; id: number; label: string; bytes: Uint8Array };
 
 let ready = false;
 
@@ -26,11 +26,8 @@ self.onmessage = async (e: MessageEvent<Req>) => {
   if (msg.type === "analyze") {
     try {
       await ensureReady();
-      // The faithful PSP engine is the core analyzer (psp flag defaults to
-      // true); the v1 feature/classify path stays available for tooling.
-      const result = msg.psp === false
-        ? analyze_and_classify(msg.label, msg.bytes)
-        : psp_analyze_and_classify(msg.label, msg.bytes);
+      // The frozen PSP SensMe engine is the only production analyzer.
+      const result = psp_analyze_and_classify(msg.label, msg.bytes);
       postMessage({ type: "analyzed", id: msg.id, result });
     } catch (err) {
       postMessage({ type: "error", id: msg.id, message: String(err) });
