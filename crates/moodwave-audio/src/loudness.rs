@@ -46,27 +46,76 @@ pub struct Loudness {
     pub rms: f32,
 }
 
+/// Incremental peak + sum-of-squares accumulator (Phase 17E, M-5).
+///
+/// Reproduces [`measure`] operation-for-operation: same `f32` peak compare,
+/// same `f64` accumulation of `f64::from(s) * f64::from(s)` in sample order,
+/// same finalization. Feeding samples in the global sample order through
+/// `push` (any chunking) yields a **bit-identical** [`Loudness`] to
+/// `measure` over the concatenated sequence — no parallel reduction, no
+/// reordering, no approximation. `measure` itself is implemented on top of
+/// this type so the two paths cannot drift.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LoudnessAccumulator {
+    peak: f32,
+    sum_sq: f64,
+    len: u64,
+}
+
+impl LoudnessAccumulator {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fold one mono sample, exactly as the `measure` loop body does.
+    pub fn push(&mut self, s: f32) {
+        let a = s.abs();
+        if a > self.peak {
+            self.peak = a;
+        }
+        self.sum_sq += f64::from(s) * f64::from(s);
+        self.len += 1;
+    }
+
+    /// Finalize: identical to the tail of [`measure`].
+    #[must_use]
+    pub fn finish(&self) -> Loudness {
+        let rms = if self.len == 0 {
+            0.0
+        } else {
+            (self.sum_sq / self.len as f64).sqrt() as f32
+        };
+        Loudness {
+            peak: self.peak,
+            rms,
+        }
+    }
+}
+
+/// Measurement-only mono downmix of one interleaved i16 frame (ADR-018).
+///
+/// Exactly the Phase 16 `measurement_mono` formula, per frame: the sum of
+/// `s as f32` over the frame divided by `channels · 32768`. For mono this is
+/// bit-identical to the legacy `s as f32 / 32768.0` path (the divisor
+/// `1 · 32768.0` is exact). Never fed to the engine — the engine performs
+/// its own native downmix.
+#[must_use]
+pub fn mono_frame(frame: &[i16], channels: usize) -> f32 {
+    frame.iter().map(|&s| s as f32).sum::<f32>() / (channels as f32 * 32768.0)
+}
+
 /// Measure peak + RMS over mono normalized samples. Deterministic `f32`
 /// accumulation in sample order (AGENTS §2: identical across platforms).
 ///
 /// Empty input yields `peak = rms = 0.0`.
 #[must_use]
 pub fn measure(samples: &[f32]) -> Loudness {
-    let mut peak = 0.0f32;
-    let mut sum_sq = 0.0f64; // f64 accumulator: avoids order-sensitive drift on long tracks
+    let mut acc = LoudnessAccumulator::new();
     for &s in samples {
-        let a = s.abs();
-        if a > peak {
-            peak = a;
-        }
-        sum_sq += f64::from(s) * f64::from(s);
+        acc.push(s);
     }
-    let rms = if samples.is_empty() {
-        0.0
-    } else {
-        (sum_sq / samples.len() as f64).sqrt() as f32
-    };
-    Loudness { peak, rms }
+    acc.finish()
 }
 
 /// Static playback gain for the Dynamic Normalizer (ADR-018, clean-room).
@@ -120,6 +169,77 @@ mod tests {
         let l = measure(&[]);
         assert_eq!(l.peak, 0.0);
         assert_eq!(l.rms, 0.0);
+    }
+
+    // --- incremental accumulator parity (Phase 17E, M-6 memory work) -----
+    //
+    // Every comparison is bit-for-bit (`to_bits`), never a tolerance: the
+    // accumulator must reproduce `measure` exactly for ANY chunking of the
+    // same sample order.
+
+    fn assert_bit_identical(l: &Loudness, r: &Loudness, ctx: &str) {
+        assert_eq!(l.peak.to_bits(), r.peak.to_bits(), "{ctx}: peak");
+        assert_eq!(l.rms.to_bits(), r.rms.to_bits(), "{ctx}: rms");
+    }
+
+    #[test]
+    fn accumulator_matches_measure_for_every_chunking() {
+        let s = sine(440.0, 0.5, 44_100, 44_100.0);
+        let want = measure(&s);
+        for chunk in [1usize, 2, 7, 1157, 4096, 11111, 44_100, 44_101] {
+            let mut acc = LoudnessAccumulator::new();
+            for c in s.chunks(chunk) {
+                for &v in c {
+                    acc.push(v);
+                }
+            }
+            assert_bit_identical(&acc.finish(), &want, &format!("chunk {chunk}"));
+        }
+    }
+
+    #[test]
+    fn accumulator_empty_and_single_sample_parity() {
+        assert_bit_identical(&LoudnessAccumulator::new().finish(), &measure(&[]), "empty");
+        let one = [0.37f32];
+        let mut acc = LoudnessAccumulator::new();
+        acc.push(one[0]);
+        assert_bit_identical(&acc.finish(), &measure(&one), "single");
+    }
+
+    #[test]
+    fn accumulator_matches_measure_on_long_signal() {
+        // 10 minutes of samples: the f64 accumulator's exactness is what the
+        // streaming decode path relies on; compare against the whole-slice
+        // oracle bit-for-bit.
+        let n = 10 * 60 * 22_050;
+        let mut acc = LoudnessAccumulator::new();
+        let mut oracle: Vec<f32> = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = (2.0 * std::f32::consts::PI * 997.0 * i as f32 / 22_050.0).sin()
+                * 0.31
+                * ((i % 97) as f32 / 97.0 - 0.5);
+            oracle.push(v);
+            acc.push(v);
+        }
+        assert_bit_identical(&acc.finish(), &measure(&oracle), "10-min stream");
+    }
+
+    #[test]
+    fn mono_frame_matches_phase16_measurement_mono() {
+        // Phase 16 wasm formula, reproduced literally here as the oracle:
+        // mono: s as f32 / 32768.0; stereo: (l + r) / (2 * 32768.0).
+        for s in [0i16, 1, -1, 32767, -32768, 12345] {
+            let want = s as f32 / 32768.0;
+            assert_eq!(mono_frame(&[s], 1).to_bits(), want.to_bits(), "mono {s}");
+        }
+        for (l, r) in [(1000i16, -1000), (32767, 32767), (-32768, 1), (0, 0)] {
+            let want = (l as f32 + r as f32) / (2.0 * 32768.0);
+            assert_eq!(
+                mono_frame(&[l, r], 2).to_bits(),
+                want.to_bits(),
+                "st {l},{r}"
+            );
+        }
     }
 
     #[test]

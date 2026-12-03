@@ -113,6 +113,40 @@ pub fn load_pcm_bytes_with_report(
     decode_pcm_reader(label, std::io::Cursor::new(bytes.to_vec()), &hint)
 }
 
+/// Result of the bounded-memory streaming decode (Phase 17E, M-5).
+#[derive(Debug)]
+pub struct StreamedDecode {
+    /// Interleaved i16 PCM retained for the analysis window: at most
+    /// `analysis_prefix_frames(rate)` frames (≈ 45 s at every supported
+    /// rate), or the whole track when shorter / the rate is unsupported.
+    pub pcm: Pcm,
+    /// Recoverable-error accounting over the **whole** file (WP-3, M-6).
+    pub report: DecodeReport,
+    /// Loudness measured over the **whole** decoded track, bit-identical to
+    /// `measure(measurement_mono(full_pcm))` (ADR-018 semantics preserved).
+    pub loudness: crate::loudness::Loudness,
+}
+
+/// Decode in-memory bytes with bounded working memory (M-5): the PCM kept
+/// for the frozen engine is capped at the analysis-window prefix
+/// (`moodwave_psp_orig::analysis_prefix_frames`), loudness accumulates
+/// incrementally over the full track, and the WP-3 packet accounting is
+/// unchanged. Every packet is still decoded (loudness needs the full
+/// track); only the retained PCM is bounded.
+///
+/// Same error taxonomy as [`load_pcm_bytes_with_report`]: fatal failures
+/// never produce a result; recoverable skips are counted.
+pub fn load_pcm_streaming(label: &str, bytes: &[u8]) -> Result<StreamedDecode, AudioError> {
+    let mut hint = symphonia::core::formats::probe::Hint::new();
+    if let Some(ext) = std::path::Path::new(label)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
+        hint.with_extension(ext);
+    }
+    decode_core(label, std::io::Cursor::new(bytes.to_vec()), &hint, true)
+}
+
 fn decode_pcm_reader<R>(
     label: &str,
     reader: R,
@@ -121,17 +155,164 @@ fn decode_pcm_reader<R>(
 where
     R: symphonia::core::io::MediaSource + 'static,
 {
-    let (rate, interleaved, channels, report) = decode_interleaved_f32(label, reader, hint)?;
-    if interleaved.is_empty() {
+    let streamed = decode_core(label, reader, hint, false)?;
+    Ok((streamed.pcm, streamed.report))
+}
+
+/// The single decode loop shared by every entry point (no second decoder).
+/// `streaming` selects the bounded-memory mode: PCM retention capped at the
+/// rate's analysis prefix + incremental loudness accumulation. With
+/// `streaming == false` the behavior is the pre-M-5 full-track decode
+/// (loudness still accumulated — a few f64 ops per sample — but the full
+/// PCM is retained and the loudness result is discarded by callers).
+fn decode_core<R>(
+    label: &str,
+    reader: R,
+    hint: &symphonia::core::formats::probe::Hint,
+    streaming: bool,
+) -> Result<StreamedDecode, AudioError>
+where
+    R: symphonia::core::io::MediaSource + 'static,
+{
+    use symphonia::core::codecs::audio::AudioDecoderOptions;
+    use symphonia::core::codecs::CodecParameters;
+    use symphonia::core::errors::Error;
+    use symphonia::core::formats::{FormatOptions, TrackType};
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+
+    let mss = MediaSourceStream::new(Box::new(reader), Default::default());
+    let mut reader = symphonia::default::get_probe()
+        .probe(
+            hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|_| AudioError::NoAudioTrack(label.to_string()))?;
+
+    let track = reader
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| AudioError::NoAudioTrack(label.to_string()))?;
+    let track_id = track.id;
+    let audio_params = match track.codec_params.as_ref() {
+        Some(CodecParameters::Audio(a)) => a.clone(),
+        _ => return Err(AudioError::NoAudioTrack(label.to_string())),
+    };
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+        .map_err(|_| AudioError::Decode(label.to_string()))?;
+
+    // Bounded retention target: only for rates the frozen engine supports
+    // (unsupported rates keep full retention so the adapter's rejection
+    // path — and its error kind — is unchanged).
+    let rate = audio_params.sample_rate.map(|r| r as usize).unwrap_or(0);
+    let prefix_frames: Option<usize> = if streaming {
+        moodwave_psp_orig::analysis_prefix_frames(rate as u32)
+    } else {
+        None
+    };
+
+    let mut samples: Vec<i16> = Vec::new();
+    let mut channels = 0usize;
+    let mut report = DecodeReport {
+        decoded_packets: 0,
+        skipped_packets: 0,
+    };
+    let mut loud = crate::loudness::LoudnessAccumulator::new();
+    // Frame-alignment carry across packets: reproduces the whole-track
+    // `chunks(ch)` semantics of the Phase 16 measurement downmix exactly,
+    // whatever packet boundaries the decoder produces.
+    let mut carry: Vec<i16> = Vec::new();
+
+    loop {
+        let packet = match reader.next_packet() {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
+            Err(Error::ResetRequired) => break,
+            Err(err) => {
+                return Err(AudioError::Decode(format!("{label}: {err}")));
+            }
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                report.decoded_packets += 1;
+                if channels == 0 {
+                    channels = decoded.num_planes();
+                }
+                // Convert this packet only: pinned f32→i16 (D-12), then the
+                // f32 buffer is dropped — no whole-track f32 retention.
+                let mut buf: Vec<f32> = Vec::new();
+                decoded.copy_to_vec_interleaved(&mut buf);
+                let mut sv: Vec<i16> = Vec::with_capacity(carry.len() + buf.len());
+                sv.append(&mut carry);
+                sv.extend(buf.iter().map(|&f| f32_to_i16(f)));
+                drop(buf);
+                // Retention: keep at most the analysis prefix (frame-
+                // aligned); never grow the buffer past the cap so the
+                // allocation itself stays bounded (truncate alone would
+                // keep the full-track capacity).
+                if let Some(pf) = prefix_frames {
+                    let cap = pf.saturating_mul(channels.max(1));
+                    let keep = cap.saturating_sub(samples.len()).min(sv.len());
+                    samples.extend_from_slice(&sv[..keep]);
+                } else {
+                    samples.extend_from_slice(&sv);
+                }
+                // Loudness: mono frames in exact global sample order; the
+                // sub-frame remainder carries into the next packet so the
+                // frame boundaries match the whole-track `chunks(ch)`
+                // semantics of the Phase 16 measurement downmix exactly
+                // (`max(1)` mirrors its channel guard; `channels` is set
+                // from the first decoded packet above).
+                let ch = channels.max(1);
+                let frames = sv.len() / ch;
+                for f in 0..frames {
+                    loud.push(crate::loudness::mono_frame(&sv[f * ch..(f + 1) * ch], ch));
+                }
+                carry = sv[frames * ch..].to_vec();
+            }
+            // Recoverable per-packet corruption: skip, but count it (M-6) —
+            // this is the only layer that sees the packet, so the count
+            // cannot double-count. The skip must never be silent.
+            Err(Error::DecodeError(_)) => report.skipped_packets += 1,
+            Err(err) => {
+                return Err(AudioError::Decode(format!("{label}: {err}")));
+            }
+        }
+    }
+
+    // Trailing partial frame (only possible on malformed streams): the
+    // whole-track `chunks(ch)` oracle would process it as a short frame —
+    // reproduce that exactly.
+    if !carry.is_empty() && channels > 0 {
+        loud.push(crate::loudness::mono_frame(&carry, channels));
+    }
+
+    // Error taxonomy and check order identical to the pre-M-5 path:
+    // channels default, then unknown-rate fatal, then empty.
+    if channels == 0 {
+        channels = 1;
+    }
+    if rate == 0 {
+        return Err(AudioError::Decode(format!("{label}: unknown sample rate")));
+    }
+    if samples.is_empty() {
         return Err(AudioError::Empty(label.to_string()));
     }
-    let samples: Vec<i16> = interleaved.iter().map(|&f| f32_to_i16(f)).collect();
-    let pcm = Pcm {
-        sample_rate: rate as u32,
-        channels: channels as u16,
-        samples,
-    };
-    Ok((pcm, report))
+    Ok(StreamedDecode {
+        pcm: Pcm {
+            sample_rate: rate as u32,
+            channels: channels as u16,
+            samples,
+        },
+        report,
+        loudness: loud.finish(),
+    })
 }
 
 /// Pinned f32 (−1..=1) → i16 conversion (D-12). Deterministic on every platform.
@@ -152,93 +333,6 @@ fn f32_to_i16(f: f32) -> i16 {
     } else {
         scaled as i16
     }
-}
-
-fn decode_interleaved_f32<R>(
-    path: &str,
-    reader: R,
-    hint: &symphonia::core::formats::probe::Hint,
-) -> Result<(usize, Vec<f32>, usize, DecodeReport), AudioError>
-where
-    R: symphonia::core::io::MediaSource + 'static,
-{
-    use symphonia::core::codecs::audio::AudioDecoderOptions;
-    use symphonia::core::codecs::CodecParameters;
-    use symphonia::core::errors::Error;
-    use symphonia::core::formats::{FormatOptions, TrackType};
-    use symphonia::core::io::MediaSourceStream;
-    use symphonia::core::meta::MetadataOptions;
-
-    let mss = MediaSourceStream::new(Box::new(reader), Default::default());
-    let mut reader = symphonia::default::get_probe()
-        .probe(
-            hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )
-        .map_err(|_| AudioError::NoAudioTrack(path.to_string()))?;
-
-    let track = reader
-        .default_track(TrackType::Audio)
-        .ok_or_else(|| AudioError::NoAudioTrack(path.to_string()))?;
-    let track_id = track.id;
-    let audio_params = match track.codec_params.as_ref() {
-        Some(CodecParameters::Audio(a)) => a.clone(),
-        _ => return Err(AudioError::NoAudioTrack(path.to_string())),
-    };
-
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
-        .map_err(|_| AudioError::Decode(path.to_string()))?;
-
-    let mut out: Vec<f32> = Vec::new();
-    let mut channels = 0usize;
-    let mut report = DecodeReport {
-        decoded_packets: 0,
-        skipped_packets: 0,
-    };
-    let rate = audio_params.sample_rate.map(|r| r as usize).unwrap_or(0);
-
-    loop {
-        let packet = match reader.next_packet() {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(Error::ResetRequired) => break,
-            Err(err) => {
-                return Err(AudioError::Decode(format!("{path}: {err}")));
-            }
-        };
-        if packet.track_id != track_id {
-            continue;
-        }
-        match decoder.decode(&packet) {
-            Ok(decoded) => {
-                report.decoded_packets += 1;
-                if channels == 0 {
-                    channels = decoded.num_planes();
-                }
-                let mut buf: Vec<f32> = Vec::new();
-                decoded.copy_to_vec_interleaved(&mut buf);
-                out.extend_from_slice(&buf);
-            }
-            // Recoverable per-packet corruption: skip, but count it (M-6) —
-            // this is the only layer that sees the packet, so the count
-            // cannot double-count. The skip must never be silent.
-            Err(Error::DecodeError(_)) => report.skipped_packets += 1,
-            Err(err) => {
-                return Err(AudioError::Decode(format!("{path}: {err}")));
-            }
-        }
-    }
-
-    if channels == 0 {
-        channels = 1;
-    }
-    if rate == 0 {
-        return Err(AudioError::Decode(format!("{path}: unknown sample rate")));
-    }
-    Ok((rate, out, channels, report))
 }
 
 #[cfg(test)]

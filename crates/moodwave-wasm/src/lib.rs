@@ -64,21 +64,26 @@ const PSP_FEATURE_VECTOR_VERSION: u32 = 2;
 #[wasm_bindgen]
 pub fn psp_analyze_and_classify(label: &str, bytes: &[u8]) -> Result<JsValue, JsError> {
     let inner = std::panic::catch_unwind(|| {
-        let (pcm, decode_report) = moodwave_audio::load_pcm_bytes_with_report(label, bytes)
+        // Bounded-memory streaming decode (Phase 17E, M-5): the PCM handed to
+        // the engine is capped at the analysis-window prefix (bit-identical
+        // outcome, asserted in `moodwave-psp-orig` tests), loudness is
+        // accumulated incrementally over the whole track (bit-identical to
+        // `measure(measurement_mono(full))`, asserted in `moodwave-audio`
+        // differential tests), and the WP-3 packet accounting is unchanged.
+        let streamed = moodwave_audio::load_pcm_streaming(label, bytes)
             .map_err(|e| JsError::new(&format!("{e}")))?;
-        let out =
-            moodwave_psp_orig::analyze_pcm(&pcm).map_err(|e| JsError::new(&format!("{e}")))?;
+        let out = moodwave_psp_orig::analyze_pcm(&streamed.pcm)
+            .map_err(|e| JsError::new(&format!("{e}")))?;
         // Dynamic Normalizer inputs (ADR-018): loudness measured on a
         // measurement-only mono downmix of the decoded PCM (never fed to the
         // engine); gain is a pure function of it, stored for playback.
-        let mono = measurement_mono(&pcm);
-        let loud = moodwave_audio::loudness::measure(&mono);
+        let loud = streamed.loudness;
         let result = AnalysisResult {
             feature_vector: psp_feature_vector(&out),
             classification: psp_classification(&out),
             loudness: Some(loud),
             normalizer_gain: Some(moodwave_audio::loudness::normalizer_gain(&loud)),
-            decode_report,
+            decode_report: streamed.report,
         };
         serde_wasm_bindgen::to_value(&result).map_err(|e| JsError::new(&e.to_string()))
     });
@@ -97,6 +102,11 @@ pub fn psp_analyze_and_classify(label: &str, bytes: &[u8]) -> Result<JsValue, Js
 
 /// Measurement-only mono downmix of interleaved i16 PCM for loudness (ADR-018).
 /// Never fed to the engine — the engine performs its own native downmix.
+///
+/// Production streaming measures loudness incrementally during decode via
+/// `moodwave_audio::loudness::mono_frame` (Phase 17E, M-5); this whole-track
+/// form is retained as the test oracle for that formula's semantics.
+#[cfg(test)]
 fn measurement_mono(pcm: &moodwave_psp_orig::Pcm) -> Vec<f32> {
     let ch = (pcm.channels as usize).max(1);
     if ch == 1 {

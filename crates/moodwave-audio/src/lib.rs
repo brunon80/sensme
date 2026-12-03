@@ -10,7 +10,7 @@ pub mod audio;
 pub mod loudness;
 
 pub use audio::{
-    load_pcm, load_pcm_bytes, load_pcm_bytes_with_report, load_pcm_with_report, AudioError,
-    DecodeReport, PCM_CONVERSION_VERSION,
+    load_pcm, load_pcm_bytes, load_pcm_bytes_with_report, load_pcm_streaming, load_pcm_with_report,
+    AudioError, DecodeReport, StreamedDecode, PCM_CONVERSION_VERSION,
 };
 pub use moodwave_psp_orig::Pcm;

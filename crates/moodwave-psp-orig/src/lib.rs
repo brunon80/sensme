@@ -59,6 +59,49 @@ pub const PSP_TO_CORE: [usize; 13] = [
     6,  // dance    → dance
 ];
 
+/// Minimum **input frames** at a supported rate that provably produce the
+/// full 969-chunk analysis window bit-identically (Phase 17E, M-5).
+///
+/// Derived from the frozen resampler contract (verified against the vendored
+/// implementation, not assumed):
+///   * 22050: verbatim copy — 969 × 1024 Q14 words = 992 256 frames.
+///   * 32000 / 48000: the polyphase resampler is chunk-synchronous — each
+///     full `RS_IN_FRAMES[ridx]`-frame input chunk contributes exactly 1024
+///     output words (partial tails are dropped), and its reads only reach
+///     backward into the carried history, never past the current chunk —
+///     so 969 full input chunks (969 × IN frames) are exactly sufficient.
+///   * 44100: the decimation FIR emits `floor(dm.len() / 2)` words and word
+///     `g` reads `dm[2g−37 ..= 2g+2]`, but only taps up to the last
+///     non-zero one contribute — the frozen table's final tap is 0, so the
+///     effective forward reach is index `2g+1` (derived from the table, not
+///     assumed). The last word of chunk 969 (g = 992 255) then reads index
+///     1 984 511, so 1 984 512 frames are needed (tight: one frame less
+///     drops the final full chunk, asserted by test).
+///
+/// Feeding a PCM sliced to this prefix through the adapter yields a
+/// bit-identical `PspOutcome` for any track at least this long (asserted
+/// by test at every supported rate and channel count).
+pub fn analysis_prefix_frames(rate: u32) -> Option<usize> {
+    let ridx = sensme_orig::native_rate_index(rate)?;
+    let words = MAX_CHUNKS * CHUNK_WORDS; // 969 × 1024 = 992 256
+    Some(match ridx {
+        0 => words,
+        1 => MAX_CHUNKS * sensme_orig::tables_resample::RS_IN_FRAMES[1] as usize,
+        2 => {
+            // Word g reads dm[2g−37+j] for tap j (base offset −37 is fixed
+            // by the frozen FUN_0010d860 port). The last word needed is
+            // g = words−1; only taps up to the last non-zero one change
+            // the output, so the required length is one past that read.
+            let taps = &sensme_orig::tables_resample::FIR_44100;
+            let last_nz = taps.iter().rposition(|&t| t != 0).unwrap_or(taps.len() - 1) as i64;
+            let idx_max = 2 * (words as i64 - 1) - 37 + last_nz;
+            (idx_max + 1) as usize
+        }
+        3 => MAX_CHUNKS * sensme_orig::tables_resample::RS_IN_FRAMES[3] as usize,
+        _ => unreachable!(),
+    })
+}
+
 /// Interleaved i16 PCM at the original decoded rate and channel count — the
 /// engine's input contract (D-3). No downmix, no resample, no normalization is
 /// applied before the engine; the native input chain inside `sensme-orig` does
@@ -585,6 +628,64 @@ mod tests {
             let after = analyze_pcm(&pcm).unwrap();
             let fresh = analyze_pcm(&pcm).unwrap();
             assert_outcome_eq(&after, &fresh, &format!("{rate} after dropped stream"));
+        }
+    }
+
+    // --- analysis-window prefix slicing (Phase 17E, M-5) ------------------
+    //
+    // The bounded-memory pipeline feeds the engine a PCM sliced to
+    // `analysis_prefix_frames`. These tests pin that the slice is exactly
+    // sufficient (bit-identical outcome vs the full track) and exactly
+    // tight (one frame less changes the outcome) at every rate.
+
+    fn sine_pcm(rate: u32, frames: usize, channels: u16) -> Pcm {
+        let samples = (0..frames * channels as usize)
+            .map(|i| {
+                (8000.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / rate as f64).sin())
+                    as i16
+            })
+            .collect();
+        Pcm {
+            sample_rate: rate,
+            channels,
+            samples,
+        }
+    }
+
+    #[test]
+    fn prefix_slice_is_bit_identical_at_every_rate() {
+        for rate in SUPPORTED_RATES {
+            for ch in [1u16, 2] {
+                let need = analysis_prefix_frames(rate).unwrap();
+                // prefix + 3 s of extra audio: the full track produces more
+                // than 969 chunks; the slice produces exactly 969.
+                let full = sine_pcm(rate, need + 3 * rate as usize, ch);
+                let sliced = sine_pcm(rate, need, ch);
+                let want = analyze_pcm(&full).unwrap();
+                assert_eq!(want.fed_chunks, MAX_CHUNKS, "{rate}/{ch}: cap not reached");
+                let got = analyze_pcm(&sliced).unwrap();
+                assert_outcome_eq(&want, &got, &format!("{rate} ch{ch} prefix slice"));
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_bound_is_tight() {
+        // One frame below the bound must change the outcome: at 22050/32000/
+        // 48000 the final full chunk is lost (fed_chunks drops); at 44100 the
+        // FIR's last word reads a zero instead of a real sample, changing the
+        // pair accumulators. Either way the outcome is NOT equal — proving
+        // the bound is minimal, not merely sufficient.
+        for rate in SUPPORTED_RATES {
+            let need = analysis_prefix_frames(rate).unwrap();
+            let full = sine_pcm(rate, need + 100, 2);
+            let short = sine_pcm(rate, need - 1, 2);
+            let want = analyze_pcm(&full).unwrap();
+            let got = analyze_pcm(&short).unwrap();
+            let differs = want.fed_chunks != got.fed_chunks
+                || want.pairs != got.pairs
+                || want.mask != got.mask;
+            assert!(differs, "{rate}: prefix-1 unexpectedly equals full outcome");
         }
     }
 }
