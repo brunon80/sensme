@@ -117,8 +117,9 @@ pub fn load_pcm_bytes_with_report(
 #[derive(Debug)]
 pub struct StreamedDecode {
     /// Interleaved i16 PCM retained for the analysis window: at most
-    /// `analysis_prefix_frames(rate)` frames (≈ 45 s at every supported
-    /// rate), or the whole track when shorter / the rate is unsupported.
+    /// `analysis_retention_frames(rate)` frames (native seek offset +
+    /// ≈ 45 s window at every supported rate, Phase 20), or the whole track
+    /// when shorter / the rate is unsupported.
     pub pcm: Pcm,
     /// Recoverable-error accounting over the **whole** file (WP-3, M-6).
     pub report: DecodeReport,
@@ -201,15 +202,27 @@ where
     };
 
     let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+        .make_audio_decoder(
+            &audio_params,
+            &AudioDecoderOptions::default().gapless(false),
+        )
         .map_err(|_| AudioError::Decode(label.to_string()))?;
 
-    // Bounded retention target: only for rates the frozen engine supports
-    // (unsupported rates keep full retention so the adapter's rejection
-    // path — and its error kind — is unchanged).
+    // Bounded retention target: seek offset + analysis prefix for rates the
+    // frozen engine supports (Phase 20, GAP-2b; unsupported rates keep full
+    // retention so the adapter's rejection path — and its error kind — is
+    // unchanged).
+    //
+    // `gapless(false)` (Phase 20): the decoded stream stays in **raw decoder
+    // coordinates** — frame-aligned, encoder delay/padding included — which
+    // is the coordinate system of the Phase 18B native captures (the native
+    // decoder performs no gapless trim). The adapter's window offset
+    // (`analysis_window_offset_frames`) is defined in these coordinates.
+    // Sample values are unchanged where the two modes overlap (verified
+    // bit-exact, Phase 20 policy §1.3); only the trim is disabled.
     let rate = audio_params.sample_rate.map(|r| r as usize).unwrap_or(0);
     let prefix_frames: Option<usize> = if streaming {
-        moodwave_psp_orig::analysis_prefix_frames(rate as u32)
+        moodwave_psp_orig::analysis_retention_frames(rate as u32)
     } else {
         None
     };

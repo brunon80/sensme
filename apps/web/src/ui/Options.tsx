@@ -21,7 +21,7 @@ interface Props {
   onEnrich: () => void;
   onWipe: () => void;
   onImport: () => void;
-  meta: { pspAlgorithmVersion: string; pcmConversionVersion: string; loudnessVersion: number } | null;
+  meta: { pspAlgorithmVersion: string; pcmConversionVersion: string; loudnessVersion: number; analysisWindowVersion: string } | null;
   onClose: () => void;
 }
 
@@ -99,7 +99,7 @@ export function Options({ settings, onSettings, onClearFavourites, onClearBlocke
             used.
             <br />
             engine {meta?.pspAlgorithmVersion} · pcm {meta?.pcmConversionVersion} ·
-            loudness v{meta?.loudnessVersion}
+            loudness v{meta?.loudnessVersion} · window {meta?.analysisWindowVersion}
             {item("Back", () => setPage("root"))}
           </div>
         )}

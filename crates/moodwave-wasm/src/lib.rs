@@ -37,6 +37,10 @@ struct AnalysisResult {
     /// a clean success. Fatal decode failures never reach this bundle — they
     /// reject the call.
     decode_report: moodwave_audio::DecodeReport,
+    /// Start of the analyzed window in the decoded track, in milliseconds
+    /// (Phase 20, GAP-2b): the native seek offset (≈15 s), or 0 when the
+    /// short-file clamp applied.
+    analysis_window_start_ms: u64,
 }
 
 /// Feature-vector layout version for PSP-engine outputs (Phase 16 layout).
@@ -84,6 +88,7 @@ pub fn psp_analyze_and_classify(label: &str, bytes: &[u8]) -> Result<JsValue, Js
             loudness: Some(loud),
             normalizer_gain: Some(moodwave_audio::loudness::normalizer_gain(&loud)),
             decode_report: streamed.report,
+            analysis_window_start_ms: out.window_start_ms,
         };
         serde_wasm_bindgen::to_value(&result).map_err(|e| JsError::new(&e.to_string()))
     });
@@ -164,6 +169,7 @@ struct ContractMeta {
     psp_algorithm_version: &'static str,
     pcm_conversion_version: &'static str,
     loudness_version: u32,
+    analysis_window_version: &'static str,
     channels: [&'static str; 13],
 }
 
@@ -173,6 +179,7 @@ pub fn contract_meta() -> JsValue {
         psp_algorithm_version: moodwave_psp_orig::PSP_ENGINE_VERSION,
         pcm_conversion_version: moodwave_audio::PCM_CONVERSION_VERSION,
         loudness_version: moodwave_audio::loudness::LOUDNESS_VERSION,
+        analysis_window_version: moodwave_psp_orig::ANALYSIS_WINDOW_VERSION,
         channels: Channel::ALL.map(|c| c.id()),
     };
     serde_wasm_bindgen::to_value(&meta).unwrap_or(JsValue::NULL)
@@ -194,6 +201,7 @@ mod tests {
             chunks: 64,
             fed_chunks: 64,
             window_ms: 2975,
+            window_start_ms: 14_994,
             analysis_channels: 2,
             mono_unverified: false,
         }

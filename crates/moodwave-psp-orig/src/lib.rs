@@ -21,6 +21,15 @@ use sensme_orig::{NativeChain, Session, CATEGORY_TO_BIT};
 /// `weights_version`). Bump only on a re-vendor of a new frozen release.
 pub const PSP_ENGINE_VERSION: &str = "psp-orig-0.1.0-frozen";
 
+/// Analysis-window policy version (Phase 20, GAP-2b). The native PSP seeks
+/// the raw decoder stream before analyzing (Phase 18B: raw sample 661 248 =
+/// MPEG frame 574 = 14.994286 s at 44 100 Hz for 9/10 verified sources;
+/// Trust at frame 573 — one frame earlier, mechanism unresolved, ±1-frame
+/// fidelity bound). Bump when the window-selection policy below changes;
+/// this is *adapter* policy, not engine code, so `PSP_ENGINE_VERSION` stays
+/// byte-true for the frozen release.
+pub const ANALYSIS_WINDOW_VERSION: &str = "seek15-1";
+
 /// The PSP analysis window: the native app analyzed exactly 969 output chunks
 /// (~45 s @ 22050 Hz) in every capture. The adapter feeds at most this many
 /// chunks to the `Session` (D-8).
@@ -80,7 +89,9 @@ pub const PSP_TO_CORE: [usize; 13] = [
 ///
 /// Feeding a PCM sliced to this prefix through the adapter yields a
 /// bit-identical `PspOutcome` for any track at least this long (asserted
-/// by test at every supported rate and channel count).
+/// by test at every supported rate and channel count). With the Phase 20
+/// window offset, the bounded pipeline retains `analysis_retention_frames`
+/// (offset + this prefix) and the adapter selects the window itself.
 pub fn analysis_prefix_frames(rate: u32) -> Option<usize> {
     let ridx = sensme_orig::native_rate_index(rate)?;
     let words = MAX_CHUNKS * CHUNK_WORDS; // 969 × 1024 = 992 256
@@ -100,6 +111,58 @@ pub fn analysis_prefix_frames(rate: u32) -> Option<usize> {
         3 => MAX_CHUNKS * sensme_orig::tables_resample::RS_IN_FRAMES[3] as usize,
         _ => unreachable!(),
     })
+}
+
+/// Native analysis-window seek offset in **input frames** (per-channel
+/// sample positions) at a supported rate (Phase 20, GAP-2b).
+///
+/// The Phase 18B evidence (frozen repo, `SENSME_GAP2B_WINDOW_OFFSET_REPORT.md`)
+/// shows the native app seeks the raw decoder stream to the last MPEG frame
+/// boundary at or before exactly 15.000 s — `floor(15 × rate / 1152) × 1152`
+/// raw decoder samples — then analyzes one contiguous 969 × 2048-frame
+/// window. The native decoder performs no gapless trim, so the app decodes
+/// in raw coordinates too (`gapless(false)` in `moodwave-audio`) and applies
+/// this constant directly.
+///
+/// The 1152-sample floor is frame-aligned at every supported rate: MPEG-1
+/// Layer III frames are 1152 samples (32 000/44 100/48 000 Hz); MPEG-2 Layer
+/// III frames are 576 samples, which divides 1152 (22 050 Hz).
+///
+/// | Rate | Offset frames | Time |
+/// |---|---|---|
+/// | 22 050 | 330 624 | 14.994286 s |
+/// | 32 000 | 479 232 | 14.976000 s |
+/// | 44 100 | 661 248 | 14.994286 s (native frame 574) |
+/// | 48 000 | 720 000 | 15.000000 s |
+///
+/// Trust's capture sits one frame (1 152 samples, 26.1 ms) earlier; the
+/// mechanism is unresolved (18B) and no per-track heuristic is justified —
+/// the accepted fidelity bound is ±1 MPEG frame.
+pub fn analysis_window_offset_frames(rate: u32) -> Option<usize> {
+    sensme_orig::native_rate_index(rate)?;
+    Some((15_usize.saturating_mul(rate as usize) / 1152) * 1152)
+}
+
+/// Total input frames a bounded streaming decode must retain for the
+/// offset window: seek offset + analysis prefix (Phase 20). `None` for
+/// unsupported rates (full retention, unchanged rejection path).
+pub fn analysis_retention_frames(rate: u32) -> Option<usize> {
+    let off = analysis_window_offset_frames(rate)?;
+    let prefix = analysis_prefix_frames(rate)?;
+    off.checked_add(prefix)
+}
+
+/// Resolve the window for one decoded track: `(offset_frames, window_start_ms)`.
+/// Short-file clamp (Phase 20 policy §5.1): a track no longer than the
+/// offset is analyzed from sample 0 (native behavior for <15 s tracks is
+/// unevidenced; this is the conservative deterministic fallback and keeps
+/// short-file behavior identical to pre-Phase-20). Pure function of
+/// `(rate, frames)` — deterministic, content-independent.
+fn resolve_window(rate: u32, frames: usize) -> (usize, u64) {
+    match analysis_window_offset_frames(rate) {
+        Some(off) if frames > off => (off, (off as u64 * 1000) / rate as u64),
+        _ => (0, 0),
+    }
 }
 
 /// Interleaved i16 PCM at the original decoded rate and channel count — the
@@ -166,6 +229,10 @@ pub struct PspOutcome {
     pub fed_chunks: usize,
     /// Duration of the analyzed window in milliseconds.
     pub window_ms: u64,
+    /// Start of the analyzed window in the decoded (raw-coordinate) track, in
+    /// milliseconds (Phase 20, GAP-2b): the native seek offset, or 0 when the
+    /// short-file clamp applied (track shorter than the offset).
+    pub window_start_ms: u64,
     /// Channel count the analysis ran on (1 or 2).
     pub analysis_channels: u16,
     /// GAP-6: mono path is implemented but NOT_EXERCISED against a native
@@ -220,10 +287,15 @@ pub struct PspStream {
     exhausted: bool,
     channels: u16,
     mono_unverified: bool,
+    window_start_ms: u64,
 }
 
 impl PspStream {
-    /// Create a stream, gating rate/channels. Does not feed any chunks yet.
+    /// Create a stream, gating rate/channels, then applying the native
+    /// analysis-window seek (Phase 20, GAP-2b): the frozen engine is fed the
+    /// PCM slice `[offset, offset + prefix]` in raw decoder coordinates —
+    /// the engine itself has no seek and stays untouched. Short tracks fall
+    /// back to offset 0 (see `resolve_window`). Does not feed any chunks yet.
     pub fn new(pcm: &Pcm) -> Result<Self, PspError> {
         if sensme_orig::native_rate_index(pcm.sample_rate).is_none() {
             return Err(PspError::UnsupportedRate(pcm.sample_rate));
@@ -231,8 +303,20 @@ impl PspStream {
         if pcm.channels != 1 && pcm.channels != 2 {
             return Err(PspError::UnsupportedChannels(pcm.channels));
         }
-        let chain = NativeChain::new(&pcm.samples, pcm.sample_rate, pcm.channels as u32)
-            .ok_or(PspError::ChainRejected)?;
+        let ch = pcm.channels as usize;
+        let frames = pcm.samples.len() / ch;
+        let (offset, window_start_ms) = resolve_window(pcm.sample_rate, frames);
+        let start = offset * ch;
+        let window_len = analysis_prefix_frames(pcm.sample_rate)
+            .unwrap_or(frames - offset)
+            .saturating_mul(ch);
+        let end = start.saturating_add(window_len).min(pcm.samples.len());
+        let chain = NativeChain::new(
+            &pcm.samples[start..end],
+            pcm.sample_rate,
+            pcm.channels as u32,
+        )
+        .ok_or(PspError::ChainRejected)?;
         Ok(Self {
             chain,
             session: Session::configured(),
@@ -240,6 +324,7 @@ impl PspStream {
             exhausted: false,
             channels: pcm.channels,
             mono_unverified: pcm.channels == 1,
+            window_start_ms,
         })
     }
 
@@ -281,6 +366,7 @@ impl PspStream {
             fed,
             channels,
             mono_unverified,
+            window_start_ms,
             ..
         } = self;
         session.record_open_backfill();
@@ -307,6 +393,7 @@ impl PspStream {
             chunks,
             fed_chunks: fed,
             window_ms: (fed as u64 * CHUNK_WORDS as u64 * 1000) / ENGINE_RATE,
+            window_start_ms,
             analysis_channels: channels,
             mono_unverified,
         }
@@ -431,7 +518,8 @@ mod tests {
 
     #[test]
     fn window_caps_at_max_chunks() {
-        // ~60 s at 44100 → far more than 969 output chunks; feeding must cap.
+        // 60 s at 44100 = offset (15 s) + window (45 s) exactly: far more
+        // than 969 output chunks inside the window; feeding must cap.
         let pcm = sine_stereo(44_100, 60);
         let out = analyze_pcm(&pcm).unwrap();
         assert_eq!(out.fed_chunks, MAX_CHUNKS);
@@ -522,6 +610,10 @@ mod tests {
         assert_eq!(a.kind2, b.kind2, "{ctx}: kind2");
         assert_eq!(a.kind3, b.kind3, "{ctx}: kind3");
         assert_eq!(a.window_ms, b.window_ms, "{ctx}: window_ms");
+        assert_eq!(
+            a.window_start_ms, b.window_start_ms,
+            "{ctx}: window_start_ms"
+        );
         assert_eq!(a.fallback_applied, b.fallback_applied, "{ctx}: fallback");
     }
 
@@ -561,13 +653,13 @@ mod tests {
 
     #[test]
     fn parity_long_stereo_all_rates_straddle_window_cap() {
-        // 50 s at every supported rate produces more than 969 output chunks
-        // (verified per rate: 22050 → 1076, 32000 → 1076, 44100 → 1076,
-        // 48000 → 1076 full chunks), so the window cap must engage and
-        // whole-track and batched streaming must agree bit-for-bit across
-        // the cap boundary.
+        // 60 s at every supported rate = offset (15 s) + window (45 s)
+        // exactly, so the full 969-chunk window fits and the cap must engage
+        // (verified per rate: 1076 full input chunks available at every rate
+        // before the cap), and whole-track and batched streaming must agree
+        // bit-for-bit across the cap boundary.
         for rate in SUPPORTED_RATES {
-            let pcm = sine_stereo(rate, 50);
+            let pcm = sine_stereo(rate, 60);
             let whole = analyze_pcm(&pcm).unwrap();
             assert_eq!(
                 whole.fed_chunks, MAX_CHUNKS,
@@ -604,7 +696,7 @@ mod tests {
     #[test]
     fn parity_long_mono_all_rates_straddle_window_cap() {
         for rate in SUPPORTED_RATES {
-            let pcm = sine_mono(rate, 50);
+            let pcm = sine_mono(rate, 60);
             let whole = analyze_pcm(&pcm).unwrap();
             assert_eq!(
                 whole.fed_chunks, MAX_CHUNKS,
@@ -631,12 +723,13 @@ mod tests {
         }
     }
 
-    // --- analysis-window prefix slicing (Phase 17E, M-5) ------------------
+    // --- analysis-window prefix slicing (Phase 17E, M-5; Phase 20 offset) --
     //
-    // The bounded-memory pipeline feeds the engine a PCM sliced to
-    // `analysis_prefix_frames`. These tests pin that the slice is exactly
-    // sufficient (bit-identical outcome vs the full track) and exactly
-    // tight (one frame less changes the outcome) at every rate.
+    // The bounded-memory pipeline retains `analysis_retention_frames`
+    // (seek offset + prefix) and the adapter feeds the engine the window
+    // slice at the offset. These tests pin that the retention bound is
+    // exactly sufficient (bit-identical outcome vs the full track) and
+    // exactly tight (one frame less changes the outcome) at every rate.
 
     fn sine_pcm(rate: u32, frames: usize, channels: u16) -> Pcm {
         let samples = (0..frames * channels as usize)
@@ -656,9 +749,9 @@ mod tests {
     fn prefix_slice_is_bit_identical_at_every_rate() {
         for rate in SUPPORTED_RATES {
             for ch in [1u16, 2] {
-                let need = analysis_prefix_frames(rate).unwrap();
-                // prefix + 3 s of extra audio: the full track produces more
-                // than 969 chunks; the slice produces exactly 969.
+                let need = analysis_retention_frames(rate).unwrap();
+                // retention + 3 s of extra audio: the full track produces
+                // more than 969 chunks; the slice produces exactly 969.
                 let full = sine_pcm(rate, need + 3 * rate as usize, ch);
                 let sliced = sine_pcm(rate, need, ch);
                 let want = analyze_pcm(&full).unwrap();
@@ -671,13 +764,13 @@ mod tests {
 
     #[test]
     fn prefix_bound_is_tight() {
-        // One frame below the bound must change the outcome: at 22050/32000/
-        // 48000 the final full chunk is lost (fed_chunks drops); at 44100 the
-        // FIR's last word reads a zero instead of a real sample, changing the
-        // pair accumulators. Either way the outcome is NOT equal — proving
-        // the bound is minimal, not merely sufficient.
+        // One frame below the retention bound must change the outcome: at
+        // 22050/32000/48000 the final full chunk is lost (fed_chunks drops);
+        // at 44100 the FIR's last word reads a zero instead of a real
+        // sample, changing the pair accumulators. Either way the outcome is
+        // NOT equal — proving the bound is minimal, not merely sufficient.
         for rate in SUPPORTED_RATES {
-            let need = analysis_prefix_frames(rate).unwrap();
+            let need = analysis_retention_frames(rate).unwrap();
             let full = sine_pcm(rate, need + 100, 2);
             let short = sine_pcm(rate, need - 1, 2);
             let want = analyze_pcm(&full).unwrap();
@@ -685,7 +778,148 @@ mod tests {
             let differs = want.fed_chunks != got.fed_chunks
                 || want.pairs != got.pairs
                 || want.mask != got.mask;
-            assert!(differs, "{rate}: prefix-1 unexpectedly equals full outcome");
+            assert!(
+                differs,
+                "{rate}: retention-1 unexpectedly equals full outcome"
+            );
+        }
+    }
+
+    // --- GAP-2b analysis-window offset (Phase 20) --------------------------
+
+    #[test]
+    fn offset_exact_at_all_rates() {
+        // The 18B seek model: floor(15 × rate / 1152) × 1152.
+        assert_eq!(analysis_window_offset_frames(22_050), Some(330_624));
+        assert_eq!(analysis_window_offset_frames(32_000), Some(479_232));
+        assert_eq!(analysis_window_offset_frames(44_100), Some(661_248)); // native frame 574
+        assert_eq!(analysis_window_offset_frames(48_000), Some(720_000));
+        assert_eq!(analysis_window_offset_frames(16_000), None);
+        assert_eq!(analysis_window_offset_frames(8_000), None);
+    }
+
+    #[test]
+    fn offset_is_frame_boundary_floored_and_never_exceeds_15s() {
+        for rate in SUPPORTED_RATES {
+            let off = analysis_window_offset_frames(rate).unwrap();
+            assert_eq!(off % 1152, 0, "{rate}: offset not 1152-floored");
+            assert!(
+                (off as f64) <= 15.0 * rate as f64,
+                "{rate}: offset past 15 s"
+            );
+            assert!(
+                (off as f64) > 15.0 * rate as f64 - 1152.0,
+                "{rate}: offset more than one 1152-block below 15 s"
+            );
+            // Frame-aligned at the real MPEG frame size too (576 | 1152).
+            assert_eq!(off % 576, 0, "{rate}: offset not 576-aligned");
+        }
+    }
+
+    #[test]
+    fn retention_is_offset_plus_prefix() {
+        for rate in SUPPORTED_RATES {
+            let want = analysis_window_offset_frames(rate).unwrap()
+                + analysis_prefix_frames(rate).unwrap();
+            assert_eq!(analysis_retention_frames(rate), Some(want));
+        }
+        assert_eq!(analysis_retention_frames(16_000), None);
+    }
+
+    #[test]
+    fn window_start_recorded_at_offset_for_long_tracks() {
+        for rate in SUPPORTED_RATES {
+            let pcm = sine_pcm(rate, analysis_retention_frames(rate).unwrap() + 1000, 2);
+            let out = analyze_pcm(&pcm).unwrap();
+            let off = analysis_window_offset_frames(rate).unwrap();
+            assert_eq!(out.window_start_ms, (off as u64 * 1000) / rate as u64);
+            assert_eq!(out.fed_chunks, MAX_CHUNKS);
+        }
+    }
+
+    #[test]
+    fn short_file_clamp_analyzes_from_zero() {
+        // len ≤ offset → offset 0, outcome identical to the pre-Phase-20
+        // from-zero analysis (== frozen analyze_native on the same PCM).
+        for rate in SUPPORTED_RATES {
+            let off = analysis_window_offset_frames(rate).unwrap();
+            for frames in [off, off - 1, off / 2] {
+                let pcm = sine_pcm(rate, frames, 2);
+                let out = analyze_pcm(&pcm).unwrap();
+                assert_eq!(out.window_start_ms, 0, "{rate}/{frames}: clamp missed");
+                let want = sensme_orig::analyze_native(&pcm.samples, rate, 2);
+                assert_eq!(
+                    out.engine_mask, want,
+                    "{rate}/{frames}: clamp changed result"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_window_above_offset_uses_tail_drop() {
+        // offset < len < offset + prefix: window = [offset, len); the
+        // outcome must equal analyze_native on exactly that slice.
+        for rate in SUPPORTED_RATES {
+            let off = analysis_window_offset_frames(rate).unwrap();
+            let frames = off + analysis_prefix_frames(rate).unwrap() / 2;
+            let pcm = sine_pcm(rate, frames, 2);
+            let out = analyze_pcm(&pcm).unwrap();
+            assert_eq!(out.window_start_ms, (off as u64 * 1000) / rate as u64);
+            let slice = &pcm.samples[off * 2..frames * 2];
+            let want = sensme_orig::analyze_native(slice, rate, 2);
+            assert_eq!(out.engine_mask, want, "{rate}: partial window mismatch");
+            assert!(
+                out.fed_chunks < MAX_CHUNKS,
+                "{rate}: unexpected full window"
+            );
+        }
+    }
+
+    #[test]
+    fn offset_window_equals_frozen_engine_on_hand_sliced_window() {
+        // The adapter's internal slicing must feed the frozen engine exactly
+        // the [offset, offset+prefix] window: compare against
+        // `analyze_native` run directly on that hand slice.
+        for rate in SUPPORTED_RATES {
+            for ch in [1u16, 2] {
+                let off = analysis_window_offset_frames(rate).unwrap();
+                let prefix = analysis_prefix_frames(rate).unwrap();
+                let full = sine_pcm(rate, off + prefix + 5 * rate as usize, ch);
+                let via_adapter = analyze_pcm(&full).unwrap();
+                assert_eq!(via_adapter.fed_chunks, MAX_CHUNKS, "{rate}/{ch}: cap");
+                let slice = &full.samples[off * ch as usize..(off + prefix) * ch as usize];
+                let want = sensme_orig::analyze_native(slice, rate, ch as u32);
+                assert_eq!(
+                    via_adapter.engine_mask, want,
+                    "{rate} ch{ch} offset window vs frozen engine on hand slice"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn window_moved_relative_to_track_start() {
+        // The analyzed window is the offset slice, not the track start:
+        // `window_start_ms` pins the seek, and the fed window content equals
+        // the offset slice (pinned bit-for-bit via the frozen engine in the
+        // test above). A stationary sine gives no reliable mask delta, so
+        // the provenance field is the observable here.
+        let rate = 44_100;
+        let off = analysis_window_offset_frames(rate).unwrap();
+        let long = sine_pcm(rate, off + analysis_prefix_frames(rate).unwrap() + 1000, 2);
+        let out = analyze_pcm(&long).unwrap();
+        assert_eq!(out.window_start_ms, (off as u64 * 1000) / rate as u64);
+        assert_eq!(out.fed_chunks, MAX_CHUNKS);
+    }
+
+    #[test]
+    fn offset_deterministic_across_repeats() {
+        let pcm = sine_pcm(44_100, 60 * 44_100, 2);
+        let a = analyze_pcm(&pcm).unwrap();
+        for _ in 0..3 {
+            let b = analyze_pcm(&pcm).unwrap();
+            assert_outcome_eq(&a, &b, "repeat determinism");
         }
     }
 }

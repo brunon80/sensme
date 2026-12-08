@@ -1,0 +1,129 @@
+{
+  "phase": 21,
+  "date": "2026-12-08",
+  "mode": "read-only audit",
+  "head": "6e0869a",
+  "branch": "main",
+  "phase20_changes_uncommitted": true,
+  "frozen_baseline": {
+    "files_checked": 16,
+    "files_matched": 16,
+    "failures": [],
+    "verdict_note": "verify_frozen_baseline.py overall FAIL verdict is the app-tree-dirty guard only; frozen side clean",
+    "pins": {
+      "sensme-orig/src/lib.rs": "2145292f9f49e2ac0d4ffe33b1cf3fd78c70e66cc63efff461b67d312c52599a",
+      "sensme-orig/src/tables.rs": "f6a23351f895df4efcef8d4865d6e7645894cd3058ef136dd079362c586e49d6",
+      "sensme-orig/src/tables_resample.rs": "fc65f4c26a659c7a78fe883e9973fe09c874ca699c8720fe24240afac6f5326d",
+      "sensme-orig/Cargo.toml": "d22993b07220c07b99b70340851c07f32f887b84281b215eb3d7e04af32880c4",
+      "sensme-orig/Cargo.lock": "ecbb549a9d4396057d7aac2add0363ba2468626a2413a13d7168a55c795f4f5a"
+    },
+    "frozen_files_modified_today": 0
+  },
+  "offset": {
+    "formula": "floor(15*rate/1152)*1152",
+    "mpeg_frames": { "22050": 287, "32000": 416, "44100": 574, "48000": 625 },
+    "offsets": { "22050": 330624, "32000": 479232, "44100": 661248, "48000": 720000 },
+    "retention": { "22050": 1322880, "32000": 1919166, "44100": 2645760, "48000": 2879901 },
+    "window_start_ms": { "22050": 14994, "32000": 14976, "44100": 14994, "48000": 15000 },
+    "gapless_false_call_sites": 1,
+    "offset_application_sites": 1,
+    "max_chunks": 969,
+    "window_input_frames_per_chunk": 2048,
+    "status": "VERIFIED"
+  },
+  "fingerprint": "psp-orig-0.1.0-frozen|f32i16-1|loud2|win-seek15-1",
+  "paths_matrix_status": "VERIFIED",
+  "metadata_chain_status": "VERIFIED",
+  "migration_status": "VERIFIED",
+  "audio_loudness_status": "VERIFIED",
+  "ui_integrity_status": "VERIFIED",
+  "gates": {
+    "cargo_test_workspace": "94 passed / 0 failed",
+    "vendored_standalone": "6/6 (incl. vendored_files_match_phase14_pins)",
+    "fmt_check_per_member": "clean",
+    "clippy_d_warnings": "0 errors (pre-existing vendored-crate warnings only)",
+    "wasm_build": "OK",
+    "tsc_vite_build": "OK",
+    "migration": "OK (new fingerprint observed live)",
+    "migration_h1": "OK (all six safety scenarios)",
+    "decode_degraded": "PASS",
+    "memory_bound": "PASS (wasm analyze delta 55.1 MB <= 100 MB, 969 chunks)",
+    "normalizer": "OK",
+    "metadata": "OK",
+    "db_blocked": "OK",
+    "grid": "OK",
+    "marquee": "OK",
+    "mouse": "OK",
+    "mediasession": "OK",
+    "mobile": "OK",
+    "fourc_firefox": "OK",
+    "idb_persistence_probe": "OK (analysisWindowStartMs=14994 persisted and restored after reload)"
+  },
+  "differential": {
+    "method": "OLD = sensme_orig::analyze_native(samples[0..prefix]) (from-zero window) vs NEW = moodwave_psp_orig::analyze_pcm(full decoded track) via throwaway harness /tmp/opencode/diff",
+    "real_sources": [
+      { "source": "Brains", "rate": 44100, "channels": 2, "old_mask": "0x000e", "new_engine_mask": "0x0926", "fed": 969, "window_start_ms": 14994, "mask_changed": true },
+      { "source": "Grenade", "rate": 44100, "channels": 2, "old_mask": "0x0602", "new_engine_mask": "0x0006", "fed": 969, "window_start_ms": 14994, "mask_changed": true },
+      { "source": "Matchbox3AM", "rate": 44100, "channels": 2, "old_mask": "0x0600", "new_engine_mask": "0x0102", "fed": 969, "window_start_ms": 14994, "mask_changed": true },
+      { "source": "Methadone", "rate": 44100, "channels": 2, "old_mask": "0x0021", "new_engine_mask": "0x09a1", "fed": 969, "window_start_ms": 14994, "mask_changed": true },
+      { "source": "PrayerOfTheRefugee", "rate": 44100, "channels": 2, "old_mask": "0x0021", "new_engine_mask": "0x0023", "fed": 969, "window_start_ms": 14994, "mask_changed": true },
+      { "source": "R01_WhenImGone", "rate": 44100, "channels": 2, "old_mask": "0x0054", "new_engine_mask": "0x020c", "fed": 969, "window_start_ms": 14994, "mask_changed": true },
+      { "source": "SuddenLife", "rate": 44100, "channels": 2, "old_mask": "0x09a2", "new_engine_mask": "0x1925", "fed": 969, "window_start_ms": 14994, "mask_changed": true },
+      { "source": "TimesLikeThese", "rate": 44100, "channels": 2, "old_mask": "0x0926", "new_engine_mask": "0x0021", "fed": 969, "window_start_ms": 14994, "mask_changed": true },
+      { "source": "Trust", "rate": 44100, "channels": 2, "old_mask": "0x0420", "new_engine_mask": "0x0925", "fed": 969, "window_start_ms": 14994, "mask_changed": true },
+      { "source": "WONDERWALL", "rate": 44100, "channels": 2, "old_mask": "0x0022", "new_engine_mask": "0x0022", "fed": 969, "window_start_ms": 14994, "mask_changed": false }
+    ],
+    "synthetic_pink_noise_70s": [
+      { "fixture": "pink-22050ch1", "rate": 22050, "channels": 1, "old_mask": "0x0101", "new_engine_mask": "0x0101", "fed": 969, "window_start_ms": 14994, "mask_changed": false },
+      { "fixture": "pink-22050ch2", "rate": 22050, "channels": 2, "old_mask": "0x0101", "new_engine_mask": "0x0101", "fed": 969, "window_start_ms": 14994, "mask_changed": false },
+      { "fixture": "pink-32000ch1", "rate": 32000, "channels": 1, "old_mask": "0x0101", "new_engine_mask": "0x0101", "fed": 969, "window_start_ms": 14976, "mask_changed": false },
+      { "fixture": "pink-32000ch2", "rate": 32000, "channels": 2, "old_mask": "0x0101", "new_engine_mask": "0x0101", "fed": 969, "window_start_ms": 14976, "mask_changed": false },
+      { "fixture": "pink-44100ch1", "rate": 44100, "channels": 1, "old_mask": "0x0101", "new_engine_mask": "0x0101", "fed": 969, "window_start_ms": 14994, "mask_changed": false },
+      { "fixture": "pink-44100ch2", "rate": 44100, "channels": 2, "old_mask": "0x0101", "new_engine_mask": "0x0101", "fed": 969, "window_start_ms": 14994, "mask_changed": false },
+      { "fixture": "pink-48000ch1", "rate": 48000, "channels": 1, "old_mask": "0x0101", "new_engine_mask": "0x0101", "fed": 969, "window_start_ms": 15000, "mask_changed": false },
+      { "fixture": "pink-48000ch2", "rate": 48000, "channels": 2, "old_mask": "0x0101", "new_engine_mask": "0x0101", "fed": 969, "window_start_ms": 15000, "mask_changed": false }
+    ],
+    "repo_fixtures": [
+      { "fixture": "fixtures/formats/03 Ghost Of Days Gone By.mp3", "rate": 44100, "channels": 2, "old_mask": "0x0022", "new_engine_mask": "0x0021", "new_mask": "0x0021", "fed": 969, "window_start_ms": 14994, "mask_changed": true },
+      { "fixture": "fixtures/formats/tone.mp3", "rate": 44100, "channels": 1, "old_mask": "0x0490", "new_mask": "0x0490", "fed": 65, "window_start_ms": 0, "mask_changed": false },
+      { "fixture": "fixtures/formats/tone.wav", "rate": 44100, "channels": 1, "old_mask": "0x0090", "new_mask": "0x0090", "fed": 64, "window_start_ms": 0, "mask_changed": false },
+      { "fixture": "fixtures/formats/tone.flac", "rate": 44100, "channels": 1, "old_mask": "0x0090", "new_mask": "0x0090", "fed": 64, "window_start_ms": 0, "mask_changed": false },
+      { "fixture": "fixtures/formats/tone.m4a", "rate": 44100, "channels": 1, "old_mask": "0x0480", "new_mask": "0x0480", "fed": 65, "window_start_ms": 0, "mask_changed": false },
+      { "fixture": "fixtures/formats/tone.ogg", "rate": 44100, "channels": 1, "old_mask": "0x0490", "new_mask": "0x0490", "fed": 64, "window_start_ms": 0, "mask_changed": false },
+      { "fixture": "fixtures/formats/1-04 Worthless Words.mp3", "error": "no decodable audio track (pre-existing; probe stage; untracked fixture)" }
+    ],
+    "summary": {
+      "real_mask_changed": 9,
+      "real_unchanged": 1,
+      "synthetic_mask_changed": 0,
+      "short_fixtures_changed": 0,
+      "unexpected_differences": 0,
+      "evidence_gap": "no native final classification masks in Phase 18B captures; native parity rests on PCM-in alignment (frac_within_1lsb=1.0 across 30 pair records)"
+    }
+  },
+  "findings": [
+    { "id": "LOW-1", "severity": "LOW", "status": "PARTIALLY_IMPLEMENTED", "finding": "window provenance not exposed on FFI surface or core storage (feature-vector v2 unchanged)" },
+    { "id": "LOW-2", "severity": "LOW", "status": "NOT_APPLICABLE", "finding": "fixtures/formats/1-04 Worthless Words.mp3 undecodable (pre-existing, untracked, unreferenced)" },
+    { "id": "LOW-3", "severity": "LOW", "status": "VERIFIED", "finding": "loudness measured over raw stream; negligible shift; LOUDNESS_VERSION=2 unchanged" },
+    { "id": "INFO-1", "severity": "INFO", "status": "NOT_IMPLEMENTED", "finding": "Trust frame-573 mechanism unresolved; +/-1 MPEG-frame fidelity bound accepted" },
+    { "id": "INFO-2", "severity": "INFO", "status": "BLOCKED", "finding": "no native final-mask ground truth for the 10 sources (needs new capture campaign)" },
+    { "id": "INFO-3", "severity": "INFO", "status": "IMPLEMENTED_UNVERIFIED", "finding": "migration edges untested: app downgrade, concurrent-tab boot" },
+    { "id": "INFO-4", "severity": "INFO", "status": "NOT_APPLICABLE", "finding": "PspStream::new on directly-constructed empty Pcm yields fed=0 (unreachable in production)" }
+  ],
+  "recommended_next_phase": {
+    "name": "Phase 22 - Commit & release-harden Phase 20",
+    "in_scope": [
+      "commit the 10 modified files + 2 Phase 20 docs (decide fate of 3 pre-existing untracked docs)",
+      "re-run CI-equivalent gate set on the committed clean tree",
+      "confirm verify_frozen_baseline.py PASS on clean tree",
+      "optional only if authorized: LOW-1 provenance decision, INFO-3 edge tests"
+    ],
+    "out_of_scope": [
+      "Trust frame-573 RE capture campaign (separate RE phase)",
+      "decoder provenance work",
+      "non-MP3 native evidence",
+      "any UI change",
+      "any fingerprint/version change"
+    ]
+  }
+}

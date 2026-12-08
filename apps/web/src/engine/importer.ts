@@ -93,7 +93,7 @@ export async function importFiles(
     onProgress({ done, total: picked.length, current: file.name, errors, skipped, degraded });
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const { featureVector, classification, loudness, normalizerGain, decodeReport } =
+      const { featureVector, classification, loudness, normalizerGain, decodeReport, analysisWindowStartMs } =
         await engine.analyze(file.name, bytes);
       let title: string | null = null;
       let artist: string | null = null;
@@ -132,6 +132,8 @@ export async function importFiles(
         // M-6: the decode report is stored with the record in the same put,
         // so classification and decode status can never disagree.
         decodeReport: decodeReport ?? null,
+        // Phase 20 (GAP-2b): provenance of the analyzed window.
+        analysisWindowStartMs: analysisWindowStartMs ?? null,
       };
       if (isDegradedAnalysis(rec)) degraded += 1;
       await putRecord(rec, bytes);
@@ -192,7 +194,7 @@ export async function rebuildLibrary(
     try {
       const bytes = await getAudioBytes(rec.id);
       if (!bytes) throw new Error("audio bytes missing");
-      const { featureVector, classification, loudness, normalizerGain, decodeReport } =
+      const { featureVector, classification, loudness, normalizerGain, decodeReport, analysisWindowStartMs } =
         await engine.analyze(rec.name, bytes);
       const next: LibraryRecord = {
         ...rec,
@@ -201,6 +203,7 @@ export async function rebuildLibrary(
         loudness: loudness ?? null,
         normalizerGain: normalizerGain ?? null,
         decodeReport: decodeReport ?? null,
+        analysisWindowStartMs: analysisWindowStartMs ?? null,
       };
       if (isDegradedAnalysis(next)) degraded += 1;
       await updateRecord(next);

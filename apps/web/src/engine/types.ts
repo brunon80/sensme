@@ -10,6 +10,9 @@ export interface ContractMeta {
   pspAlgorithmVersion: string;
   pcmConversionVersion: string;
   loudnessVersion: number;
+  /** Analysis-window policy version (Phase 20, GAP-2b): the native seek
+   * offset applied before classification. */
+  analysisWindowVersion: string;
   channels: string[];
 }
 
@@ -17,9 +20,11 @@ export interface ContractMeta {
  * IndexedDB and compared on boot: a change means stored classifications are
  * stale and the library must be reprocessed with the current engine (Phase 16).
  * The PSP channel mapping is baked into `pspAlgorithmVersion` (a re-vendor of
- * the frozen engine bumps it), so it is covered transitively. */
+ * the frozen engine bumps it), so it is covered transitively. The
+ * analysis-window policy (`analysisWindowVersion`, Phase 20) changes the
+ * classifier input window and is part of the fingerprint too. */
 export function engineFingerprint(m: ContractMeta): string {
-  return `${m.pspAlgorithmVersion}|${m.pcmConversionVersion}|loud${m.loudnessVersion}`;
+  return `${m.pspAlgorithmVersion}|${m.pcmConversionVersion}|loud${m.loudnessVersion}|win-${m.analysisWindowVersion}`;
 }
 
 /** One library record persisted in IndexedDB (ADR-016). Audio bytes live
@@ -50,6 +55,10 @@ export interface LibraryRecord {
   /** Decode-stage accounting (Phase 17D, M-6); absent/null on records
    * analyzed before degradation reporting existed. */
   decodeReport?: DecodeReport | null;
+  /** Start of the analyzed window in the decoded track, ms (Phase 20,
+   * GAP-2b): the native seek offset (≈15 s) or 0 for short tracks. Absent
+   * on records analyzed before the window offset existed. */
+  analysisWindowStartMs?: number | null;
   /** Record label from metadata enrichment (ADR-019); null when unknown. */
   label?: string | null;
   /** Release catalog number alongside the label (ADR-019). */
@@ -88,6 +97,8 @@ export interface AnalysisResult {
   loudness?: Loudness | null;
   normalizerGain?: number | null;
   decodeReport?: DecodeReport | null;
+  /** Analyzed-window start in the decoded track, ms (Phase 20, GAP-2b). */
+  analysisWindowStartMs?: number;
 }
 
 /** Channels a track belongs to (score ≥ 0.5 — same threshold as the bench

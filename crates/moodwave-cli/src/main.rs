@@ -59,8 +59,13 @@ fn main() -> Result<()> {
             let out = moodwave_psp_orig::analyze_pcm(&pcm)?;
             println!("algorithm: {}", moodwave_psp_orig::PSP_ENGINE_VERSION);
             println!(
-                "fed={} chunks={} runs={} mask={:#06x}",
-                out.fed_chunks, out.chunks, out.runs, out.mask
+                "fed={} chunks={} runs={} mask={:#06x} window_start_ms={} (window {})",
+                out.fed_chunks,
+                out.chunks,
+                out.runs,
+                out.mask,
+                out.window_start_ms,
+                moodwave_psp_orig::ANALYSIS_WINDOW_VERSION
             );
             // Map the DB-column-bit mask onto the core channel set.
             let scores = moodwave_psp_orig::channel_scores(out.mask);

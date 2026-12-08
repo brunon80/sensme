@@ -124,7 +124,7 @@ await dbEval(async (store, Promise) => {
 }, ["tracks", "audio", "meta"]);
 const currentFp = await page.evaluate(() => {
   const m = window.__moodwave.engine.contract();
-  return `${m.pspAlgorithmVersion}|${m.pcmConversionVersion}|loud${m.loudnessVersion}`;
+  return `${m.pspAlgorithmVersion}|${m.pcmConversionVersion}|loud${m.loudnessVersion}|win-${m.analysisWindowVersion}`;
 });
 await page.reload({ waitUntil: "load" });
 await page.waitForFunction(() => !!document.querySelector(".empty-btn"), null, { timeout: 20000 });

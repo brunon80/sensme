@@ -3,8 +3,9 @@
 //! The streaming path (`load_pcm_streaming`) must be **bit-identical** to the
 //! pre-M-5 full-track path everywhere the pipeline is deterministic:
 //!
-//!   * retained PCM = the full-track PCM sliced to the analysis prefix
-//!     (exact sample equality, never a tolerance);
+//!   * retained PCM = the full-track PCM sliced to the analysis retention
+//!     window (seek offset + prefix, Phase 20; exact sample equality, never
+//!     a tolerance);
 //!   * loudness over the whole track = `measure(measurement_mono(full))`
 //!     (bit-for-bit `to_bits` compare) — the Phase 16 ADR-018 oracle formula
 //!     is reproduced literally in this file as the reference;
@@ -18,7 +19,9 @@
 
 use moodwave_audio::loudness::{self, Loudness};
 use moodwave_audio::{load_pcm_bytes_with_report, load_pcm_streaming, AudioError};
-use moodwave_psp_orig::{analysis_prefix_frames, analyze_pcm, Pcm, PspOutcome};
+use moodwave_psp_orig::{
+    analysis_retention_frames, analysis_window_offset_frames, analyze_pcm, Pcm, PspOutcome,
+};
 
 /// Phase 16 wasm `measurement_mono` reproduced literally as the loudness
 /// oracle (ADR-018 semantics: measurement-only downmix, never engine-fed).
@@ -49,6 +52,10 @@ fn assert_outcome_eq(a: &PspOutcome, b: &PspOutcome, ctx: &str) {
     assert_eq!(a.chunks, b.chunks, "{ctx}: chunks");
     assert_eq!(a.fed_chunks, b.fed_chunks, "{ctx}: fed_chunks");
     assert_eq!(a.window_ms, b.window_ms, "{ctx}: window_ms");
+    assert_eq!(
+        a.window_start_ms, b.window_start_ms,
+        "{ctx}: window_start_ms"
+    );
     assert_eq!(
         a.analysis_channels, b.analysis_channels,
         "{ctx}: analysis_channels"
@@ -106,8 +113,8 @@ fn assert_streaming_parity(label: &str, bytes: &[u8]) {
     // WP-3 accounting identical.
     assert_eq!(streamed.report, full_report, "{label}: decode report");
 
-    // Retained PCM is exactly the full-track prefix (bit-identical).
-    let cap = analysis_prefix_frames(full_pcm.sample_rate)
+    // Retained PCM is exactly the full-track retention window (bit-identical).
+    let cap = analysis_retention_frames(full_pcm.sample_rate)
         .map(|pf| pf * full_pcm.channels as usize)
         .unwrap_or(full_pcm.samples.len());
     let want = &full_pcm.samples[..full_pcm.samples.len().min(cap)];
@@ -131,18 +138,61 @@ fn assert_streaming_parity(label: &str, bytes: &[u8]) {
 #[test]
 fn parity_at_every_supported_rate_short_and_long_mono_stereo() {
     for rate in [22_050u32, 32_000, 44_100, 48_000] {
-        let prefix = analysis_prefix_frames(rate).unwrap();
+        let retention = analysis_retention_frames(rate).unwrap();
         for ch in [1u16, 2] {
-            // Short track: below the prefix → full retention, trivially
-            // identical, still exercises the accumulator + carry path.
+            // Short track: below the retention window → full retention,
+            // trivially identical, still exercises the accumulator + carry
+            // path.
             let short = wav_bytes(rate, ch, (rate as usize) / 2);
             assert_streaming_parity(&format!("short-{rate}-{ch}.wav"), &short);
 
-            // Long track: prefix + 2 s → crosses the 969-chunk cap; the
-            // retained PCM must be exactly the prefix and the outcome must
-            // be bit-identical to the full track.
-            let long = wav_bytes(rate, ch, prefix + 2 * rate as usize);
+            // Long track: retention + 2 s → crosses the 969-chunk cap; the
+            // retained PCM must be exactly the retention window (offset +
+            // prefix, Phase 20) and the outcome must be bit-identical to
+            // the full track.
+            let long = wav_bytes(rate, ch, retention + 2 * rate as usize);
             assert_streaming_parity(&format!("long-{rate}-{ch}.wav"), &long);
+        }
+    }
+}
+
+#[test]
+fn streaming_retention_covers_the_offset_window() {
+    // Phase 20: the streaming path must retain offset + prefix frames, and
+    // the end-to-end outcome on a long track must carry the native window
+    // start (the seek actually reaches the engine through the bounded path).
+    for rate in [22_050u32, 32_000, 44_100, 48_000] {
+        let off = analysis_window_offset_frames(rate).unwrap();
+        let retention = analysis_retention_frames(rate).unwrap();
+        for ch in [1u16, 2] {
+            let bytes = wav_bytes(rate, ch, retention + rate as usize);
+            let s = load_pcm_streaming(&format!("ret-{rate}-{ch}.wav"), &bytes).expect("decode");
+            assert_eq!(
+                s.pcm.samples.len(),
+                retention * ch as usize,
+                "{rate}/{ch}: retention must be offset + prefix"
+            );
+            let out = analyze_pcm(&s.pcm).expect("analyze");
+            assert_eq!(out.fed_chunks, 969, "{rate}/{ch}: window not full");
+            assert_eq!(
+                out.window_start_ms,
+                (off as u64 * 1000) / rate as u64,
+                "{rate}/{ch}: window start wrong"
+            );
+        }
+    }
+}
+
+#[test]
+fn streaming_decode_boundaries_straddle_the_offset() {
+    // Tracks whose length lands exactly on, just below, and just above the
+    // offset boundary: the clamp and the window must behave identically
+    // between the streaming and full-track paths (bit-for-bit outcomes).
+    for rate in [22_050u32, 44_100] {
+        let off = analysis_window_offset_frames(rate).unwrap();
+        for frames in [off - 1, off, off + 1, off + 1024] {
+            let bytes = wav_bytes(rate, 2, frames);
+            assert_streaming_parity(&format!("straddle-{rate}-{frames}.wav"), &bytes);
         }
     }
 }

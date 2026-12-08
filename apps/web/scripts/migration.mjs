@@ -53,7 +53,7 @@ await page.evaluate(async () => {
 });
 const currentFp = await page.evaluate(() => {
   const m = window.__moodwave.engine.contract();
-  return `${m.pspAlgorithmVersion}|${m.pcmConversionVersion}|loud${m.loudnessVersion}`;
+  return `${m.pspAlgorithmVersion}|${m.pcmConversionVersion}|loud${m.loudnessVersion}|win-${m.analysisWindowVersion}`;
 });
 ok(`current engine fingerprint: ${currentFp}`);
 
