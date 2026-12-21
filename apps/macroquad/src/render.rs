@@ -79,7 +79,8 @@ pub struct Renderer {
     /// Last logged furniture layout state (the `np-furniture` stderr seam).
     last_furniture_dbg: Option<String>,
     pub shadow: Texture2D,
-    /// Tile photos, cover-cropped to the card aspect (2× for AA).
+    /// Tile photos, cover-cropped to the card aspect (2×bucket, capped
+    /// at 4× for memory — see `tile_factor`).
     tile_tex: std::collections::HashMap<Entry, Texture2D>,
     pub water_mat: Material,
     /// Crossfade water material (MEMORY_PERF_PLAN item 2): identical
@@ -2869,13 +2870,24 @@ fn decode_image_sync(path: &str) -> Image {
     }
 }
 
-/// Cover-crop a photo to the card aspect at 2×`bucket` the logical card
+/// Tile supersampling factor for a bake bucket (MEMORY_PERF_PLAN item
+/// 4): 2×bucket, capped at 4×. Tiles draw at ~86×71 logical px behind
+/// a glow — 4× is already 4× supersampled — while the old uncapped
+/// 2×bucket baked 691×566 tiles at bucket 4 (~25 MB of GPU across
+/// all 16). Buckets 1–2 are unchanged (f = 2, 4), so the frozen
+/// 480×272 baselines stay byte-identical (shot mode runs at bucket
+/// 1); buckets 3–4 bake 345×282 (~6.2 MB). Pure — unit-tested.
+fn tile_factor(bucket: u32) -> f32 {
+    (2.0 * bucket as f32).min(4.0)
+}
+
+/// Cover-crop a photo to the card aspect at up to 4× the logical card
 /// size (CSS `.tile img { object-fit: cover }`; the bucket keeps tiles
-/// sharp on supersampled scene RTs).
+/// sharp on supersampled scene RTs, capped by `tile_factor`).
 fn bake_tile(img: &Image, bucket: u32) -> Texture2D {
     let card_w = cb::CARD_W * CANVAS_W;
     let card_h = cb::CARD_H * CANVAS_H;
-    let f = 2.0 * bucket as f32;
+    let f = tile_factor(bucket);
     let (w, h) = ((card_w * f).round() as u32, (card_h * f).round() as u32);
     let (iw, ih) = (img.width as f32, img.height as f32);
     let target_ar = w as f32 / h as f32;
@@ -3669,5 +3681,17 @@ mod tests {
                 assert_eq!(crop.rgba[o + 3], 255, "{entry:?}: fill alpha");
             }
         }
+    }
+
+    /// Tile bake factor (MEMORY_PERF_PLAN item 4): 2×bucket, capped at
+    /// 4×. Buckets 1–2 unchanged (frozen baselines stay byte-identical
+    /// at bucket 1); buckets 3–4 stop growing.
+    #[test]
+    fn tile_factor_caps_at_4x() {
+        assert_eq!(tile_factor(1), 2.0);
+        assert_eq!(tile_factor(2), 4.0);
+        assert_eq!(tile_factor(3), 4.0);
+        assert_eq!(tile_factor(4), 4.0);
+        assert_eq!(tile_factor(8), 4.0);
     }
 }
