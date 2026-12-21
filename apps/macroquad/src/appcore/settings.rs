@@ -6,6 +6,7 @@
 //! toggles mirror the production `Settings` (Options.tsx); `music_dir` and
 //! `favourites` are the standalone app's library bindings.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -24,6 +25,13 @@ pub struct PersistedSettings {
     /// Track ids flagged as favourites (Now-Playing `F`). App-level, not the
     /// engine DB.
     pub favourites: Vec<u64>,
+    /// Per-entry saved pseudo-random play order (`Entry::key()` → ordered
+    /// track ids). Generated ONCE per channel (`appcore::order`), then
+    /// persisted: re-entering a channel replays the same order instead of
+    /// re-shuffling. Deleted ids are pruned as the library changes; new ids
+    /// are inserted at deterministic positions — the order itself never
+    /// re-shuffles in place.
+    pub channel_orders: HashMap<String, Vec<u64>>,
 }
 
 impl Default for PersistedSettings {
@@ -35,6 +43,7 @@ impl Default for PersistedSettings {
             all_day_channels: false,
             music_dir: String::new(),
             favourites: Vec::new(),
+            channel_orders: HashMap::new(),
         }
     }
 }
@@ -91,11 +100,14 @@ mod tests {
     #[test]
     fn roundtrip_persists_all_fields() {
         let dir = scratch("rt");
+        let mut orders = HashMap::new();
+        orders.insert("energetic".to_string(), vec![3, 1, 2]);
         let s = PersistedSettings {
             show_clock: false,
             all_day_channels: true,
             music_dir: "/music".into(),
             favourites: vec![3, 7],
+            channel_orders: orders,
             ..Default::default()
         };
         save(&dir, &s).unwrap();
@@ -104,6 +116,11 @@ mod tests {
         assert!(back.all_day_channels);
         assert_eq!(back.music_dir, "/music");
         assert_eq!(back.favourites, vec![3, 7]);
+        assert_eq!(
+            back.channel_orders.get("energetic"),
+            Some(&vec![3, 1, 2]),
+            "saved channel orders survive the roundtrip"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -114,6 +131,27 @@ mod tests {
         assert!(s.show_clock && s.show_captions && s.dynamic_normalizer);
         assert!(!s.all_day_channels);
         assert!(s.favourites.is_empty());
+        assert!(s.channel_orders.is_empty());
+    }
+
+    /// A settings.json written BEFORE `channel_orders` existed (no key in
+    /// the JSON) must still load — the field defaults to empty so the first
+    /// channel visit generates its saved order.
+    #[test]
+    fn legacy_settings_json_without_channel_orders_loads() {
+        let dir = scratch("legacy");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"show_clock":false,"music_dir":"/m","favourites":[1]}"#,
+        )
+        .unwrap();
+        let s = load(&dir);
+        assert!(!s.show_clock);
+        assert_eq!(s.music_dir, "/m");
+        assert_eq!(s.favourites, vec![1]);
+        assert!(s.channel_orders.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

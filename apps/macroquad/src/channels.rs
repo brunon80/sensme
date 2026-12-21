@@ -78,6 +78,30 @@ impl Entry {
         }
     }
 
+    /// Stable persistence key (the `channel_orders` map in `settings.json`,
+    /// see `appcore::order`). These keys are FROZEN: renaming one orphans
+    /// any saved play order persisted under the old key.
+    pub fn key(self) -> &'static str {
+        match self {
+            Entry::Morning => "morning",
+            Entry::Daytime => "daytime",
+            Entry::Evening => "evening",
+            Entry::Night => "night",
+            Entry::Midnight => "midnight",
+            Entry::Energetic => "energetic",
+            Entry::Mellow => "mellow",
+            Entry::Emotional => "emotional",
+            Entry::Dance => "dance",
+            Entry::Favourites => "favourites",
+            Entry::Shuffle => "shuffle",
+            Entry::Relax => "relax",
+            Entry::Upbeat => "upbeat",
+            Entry::Lounge => "lounge",
+            Entry::Extreme => "extreme",
+            Entry::Newly => "newly",
+        }
+    }
+
     /// Backdrop photo key (scene.ts `PHOTO_MAP`, names under `assets/bg/`).
     pub fn bg_key(self) -> &'static str {
         match self {

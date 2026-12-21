@@ -211,7 +211,15 @@ Interaction (R-2):
   whether the track was already favourited on entry or was just added).
 - △/`O` or right-click opens options menu (dim scrim, panel slides in
   from right, 220 ms).
-- Per-selection shuffle order (R-2 hint).
+- Per-selection shuffle order (R-2 hint). Deviation (operator, 2026-12-21,
+  native shell only): the macroquad app keeps a SAVED pseudo-random order
+  per channel (`settings.json` `channel_orders`, `appcore::order`) —
+  generated once per channel, replayed unchanged on re-entry, deleted
+  tracks lose their position, new tracks insert at deterministic
+  positions. Rationale: id-order queues played album-by-album (the scan
+  walks folders sequentially), and a stable per-channel order is what the
+  operator prefers for Now-Playing. The web shell keeps the R-2
+  per-selection shuffle.
 
 Fidelity checklist: [ ] layout [ ] color [ ] typography [ ] icons
 [ ] animation timing [ ] behavior.

@@ -2,9 +2,10 @@
 //!
 //! `AppCore` is the single bridge between the Macroquad presentation layer and
 //! the directly-linked Moodwave engine. It owns: the engine worker handle, the
-//! one classified-library snapshot, the persisted settings + favourites, the
-//! current channel and Now-Playing queue, and the isolated playback component.
-//! Screens never touch the engine directly.
+//! one classified-library snapshot, the persisted settings + favourites + the
+//! saved per-channel pseudo-random play orders (see [`order`]), the current
+//! channel and Now-Playing queue, and the isolated playback component. Screens
+//! never touch the engine directly.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ use crate::channels::Entry;
 
 mod engine;
 mod model;
+mod order;
 mod picker;
 mod playback;
 mod settings;
@@ -157,6 +159,12 @@ impl AppCore {
                 }
             }
         }
+        if snapshot_changed && order::prune_channel_orders(&mut self.settings, &self.snapshot) {
+            // A track was deleted/evicted/wiped: its position is gone from
+            // every saved play order, persisted once. The orders themselves
+            // never re-shuffle — only the removed entries drop out.
+            self.persist_settings();
+        }
         snapshot_changed
     }
 
@@ -207,8 +215,17 @@ impl AppCore {
     }
 
     /// Build the Now-Playing queue for `entry` from the real classified library.
+    /// The order is the channel's SAVED pseudo-random order (generated once
+    /// by [`order::ensure_channel_order`], persisted in `settings.json`,
+    /// never re-shuffled in place — see the `order` module docs); `Newly`
+    /// stays recency-ordered.
     pub fn set_channel(&mut self, entry: Entry) {
         self.current_channel = Some(entry);
+        // Sync the saved order with the current library: first visit
+        // generates it, deletions prune their positions, additions insert.
+        if order::ensure_channel_order(&mut self.settings, &self.snapshot, entry) {
+            self.persist_settings();
+        }
         self.now_playing = self.build_queue(entry);
     }
 
@@ -304,37 +321,81 @@ impl Drop for AppCore {
     }
 }
 
+/// Track ids belonging to `entry` (the Now-Playing candidate set),
+/// ascending. `Newly` returns an empty set: its queue is recency-ordered
+/// and never saved-shuffled (see [`order`]). Shared by
+/// [`order::ensure_channel_order`] and [`build_queue`] so the candidate
+/// definition cannot drift between them.
+fn candidate_ids(
+    snapshot: &LibrarySnapshot,
+    settings: &PersistedSettings,
+    entry: Entry,
+) -> Vec<u64> {
+    let mut ids: Vec<u64> = match entry_channel_index(entry) {
+        Some(i) => snapshot
+            .tracks
+            .iter()
+            .filter(|t| t.channels[i])
+            .map(|t| t.id)
+            .collect(),
+        None => match entry {
+            Entry::Shuffle => snapshot.tracks.iter().map(|t| t.id).collect(),
+            Entry::Favourites => snapshot
+                .tracks
+                .iter()
+                .filter(|t| settings.is_favourite(t.id))
+                .map(|t| t.id)
+                .collect(),
+            _ => Vec::new(),
+        },
+    };
+    ids.sort_unstable();
+    ids
+}
+
 /// Build the Now-Playing queue for `entry` from the real classified library.
-/// Pure function of (snapshot, favourites, entry) — testable without booting
-/// the worker or an audio device.
+/// Pure function of (snapshot, favourites, saved channel orders, entry) —
+/// testable without booting the worker or an audio device.
+///
+/// Order: the channel's SAVED pseudo-random order when present (generated
+/// once by [`order::ensure_channel_order`] and persisted — re-entering the
+/// channel replays the same order, never re-shuffled); ids missing from the
+/// saved order (added since it was last written) append at the tail in
+/// ascending id order. Without a saved order (e.g. before the first visit,
+/// or in tests) the deterministic id order applies. `Newly` keeps its
+/// recency order. The candidate set is [`candidate_ids`], shared with
+/// [`order::ensure_channel_order`] so the two cannot drift apart.
 pub fn build_queue(
     snapshot: &LibrarySnapshot,
     settings: &PersistedSettings,
     entry: Entry,
 ) -> Vec<QueueEntry> {
-    let mut tracks: Vec<&ClassifiedTrack> = match entry_channel_index(entry) {
-        Some(i) => snapshot.tracks.iter().filter(|t| t.channels[i]).collect(),
-        None => match entry {
-            Entry::Shuffle => snapshot.tracks.iter().collect(),
-            Entry::Newly => {
-                let mut v: Vec<&ClassifiedTrack> = snapshot.tracks.iter().collect();
-                // Newly Added: most recently modified first.
-                v.sort_by_key(|a| std::cmp::Reverse(a.modified_epoch));
-                v
-            }
-            Entry::Favourites => snapshot
-                .tracks
-                .iter()
-                .filter(|t| settings.is_favourite(t.id))
-                .collect(),
-            _ => Vec::new(),
-        },
-    };
-    // Stable, deterministic order by id (scan order) except Newly.
-    if entry != Entry::Newly {
-        tracks.sort_by_key(|t| t.id);
+    if entry == Entry::Newly {
+        // Newly Added: most recently modified first — recency IS its
+        // identity, never a saved shuffle.
+        let mut v: Vec<&ClassifiedTrack> = snapshot.tracks.iter().collect();
+        v.sort_by_key(|a| std::cmp::Reverse(a.modified_epoch));
+        return v.iter().map(|t| QueueEntry::from_track(t)).collect();
     }
-    tracks.iter().map(|t| QueueEntry::from_track(t)).collect()
+    let ids = candidate_ids(snapshot, settings, entry);
+    let by_id: HashMap<u64, &ClassifiedTrack> = snapshot.tracks.iter().map(|t| (t.id, t)).collect();
+    let ordered: Vec<u64> = match settings.channel_orders.get(entry.key()) {
+        Some(saved) => {
+            let pos: HashMap<u64, usize> =
+                saved.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+            // Stable sort: ids missing from the saved order keep ascending
+            // id order at the tail.
+            let mut v = ids;
+            v.sort_by_key(|id| pos.get(id).copied().unwrap_or(usize::MAX));
+            v
+        }
+        None => ids,
+    };
+    ordered
+        .iter()
+        .filter_map(|id| by_id.get(id))
+        .map(|t| QueueEntry::from_track(t))
+        .collect()
 }
 
 #[cfg(test)]
@@ -430,6 +491,70 @@ mod tests {
         assert!(core.request_artwork(1));
         assert!(!core.request_artwork(1));
         assert!(core.artwork_requested.contains(&1));
+        core.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The saved pseudo-random order (`settings.json` `channel_orders`)
+    /// drives the queue; ids missing from the saved order (added since it
+    /// was last written) append at the tail in ascending id order.
+    #[test]
+    fn build_queue_follows_saved_channel_order() {
+        let snap = snap_with(&[(1, &[0], 10), (2, &[0], 20), (3, &[0], 30)]);
+        let mut s = PersistedSettings::default();
+        s.channel_orders.insert("energetic".into(), vec![3, 1, 2]);
+        let q = build_queue(&snap, &s, Entry::Energetic);
+        assert_eq!(q.iter().map(|t| t.id).collect::<Vec<_>>(), vec![3, 1, 2]);
+
+        // A track added after the order was written lands at the tail.
+        s.channel_orders.insert("energetic".into(), vec![2, 3]);
+        let q = build_queue(&snap, &s, Entry::Energetic);
+        assert_eq!(q.iter().map(|t| t.id).collect::<Vec<_>>(), vec![2, 3, 1]);
+    }
+
+    /// `set_channel` wiring: entering a channel generates + persists its
+    /// saved pseudo-random order (`settings.json`), and re-entering reuses
+    /// it unchanged — the queue never re-shuffles in place.
+    #[test]
+    fn set_channel_persists_the_saved_order() {
+        let root = std::env::temp_dir().join(format!("mw-poc-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut core = AppCore::new(root.clone(), None);
+        // Drive the snapshot in directly: the order logic is a pure
+        // function of it (the worker's own publish races with this test).
+        core.snapshot = LibrarySnapshot {
+            tracks: (1..=8)
+                .map(|id| ClassifiedTrack {
+                    id,
+                    path: format!("/m/{id}.mp3"),
+                    title: format!("T{id}"),
+                    artist: "A".into(),
+                    album: "B".into(),
+                    duration_ms: 1000,
+                    modified_epoch: 0,
+                    channels: [true; N_CHANNELS],
+                })
+                .collect(),
+        };
+        core.set_channel(Entry::Energetic);
+        let saved = core
+            .settings
+            .channel_orders
+            .get("energetic")
+            .cloned()
+            .expect("saved order");
+        assert_eq!(saved.len(), 8);
+        // The queue plays in the saved order.
+        assert_eq!(
+            core.now_playing.iter().map(|t| t.id).collect::<Vec<_>>(),
+            saved
+        );
+        // Persisted to disk (survives restart).
+        let back = settings::load(&root);
+        assert_eq!(back.channel_orders.get("energetic"), Some(&saved));
+        // Re-entry: same order, never re-shuffled.
+        core.set_channel(Entry::Energetic);
+        assert_eq!(core.settings.channel_orders.get("energetic"), Some(&saved));
         core.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
