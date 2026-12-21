@@ -1856,7 +1856,7 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
             app.fade = Some(BackdropFade {
                 from: Entry::Morning,
                 to: Entry::Evening,
-                t0: motion::CHANNEL_SWITCH_MS * (1.0 - p as f64),
+                t0: motion::CHANNEL_SWITCH_MS * (1.0 - p),
             });
             320.0
         }
