@@ -127,6 +127,19 @@ pub struct Renderer {
     /// second. Printed by the `np_marquee*` shots so the pinned capture
     /// phase can be tuned deterministically.
     pub last_marquee: [(f32, f32); 2],
+    /// Memoized text measurements (perf plan item 6): [`MeasureKey`] →
+    /// width in logical px. Every cached label is `'static` by
+    /// construction — chip keys/descriptions, the grid-chip literals,
+    /// the empty-card constants, the 16 channel names, and the
+    /// tracked-logo glyphs — so keys own no heap memory and **no
+    /// eviction is needed**: the entry count is bounded by the static
+    /// chip vocabulary (≤ ~60 entries per raster size, unit-tested)
+    /// times the handful of distinct raster sizes a session sees (one
+    /// per `rt_scale` a resize passes through; a resize simply adds
+    /// new keys — stale ones stay bounded the same way). A cached
+    /// width is exactly what `measure_text` returned for the same
+    /// (text, font, raster, scale), so layout and pixels never change.
+    text_widths: std::collections::HashMap<MeasureKey, f32>,
 }
 
 /// World-space frame of one card: center, half extents, yaw.
@@ -148,6 +161,86 @@ pub const BG_BASE: Color = Color::new(11.0 / 255.0, 13.0 / 255.0, 18.0 / 255.0, 
 /// at `cap × max-cover bytes` (~48 × 2.25 MB worst case with the 768 px
 /// decode downscale) instead of growing for the whole session.
 const COVER_CACHE_MAX: usize = 48;
+
+/// Which of the renderer's three fonts a measurement refers to.
+/// macroquad's `Font` is `Clone`-only (no `Hash`/`Eq` — it wraps
+/// `Arc<Mutex<..>>` internals), so measurement-cache keys carry this
+/// small discriminator instead; [`FontId::resolve`] maps it back to the
+/// loaded font.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FontId {
+    Name,
+    Caption,
+    Body,
+}
+
+impl FontId {
+    fn resolve<'a>(self, name: &'a Font, caption: &'a Font, body: &'a Font) -> &'a Font {
+        match self {
+            FontId::Name => name,
+            FontId::Caption => caption,
+            FontId::Body => body,
+        }
+    }
+}
+
+/// Text-measurement cache key: everything that can change the measured
+/// width of a label — the font, the glyph rasterization size, the
+/// logical size (`measure_text` scales the raster by `size / raster`),
+/// and the label itself. `size` is part of the key because `raster_px`
+/// clamps to `MIN_RASTER` (32): at rt_scale 1, caption (≈4.1 px),
+/// small (≈5.0 px), and body (≈6.5 px) type all rasterize at 32 with
+/// different `font_scale`s — the raster alone would alias them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MeasureKey {
+    font: FontId,
+    /// Glyph rasterization size in px (the `raster_px` output).
+    raster: u16,
+    /// Logical text size in logical px (the `font_scale` numerator).
+    size: f32,
+    /// The measured label — `'static` by construction: every cached
+    /// label is a literal, a const, an `Entry::name()`, or an
+    /// `npview::Chip` field (all `&'static str`).
+    text: &'static str,
+}
+
+// `f32` implements neither `Eq` nor `Hash`, so both are written by hand
+// over `to_bits`: every call site derives `size` from the same token
+// arithmetic (`type_::*_SIZE_H * CANVAS_H`), so bit-exact comparison is
+// correct — and conservative: two call sites that ever disagreed by an
+// ulp would simply get separate entries, each caching its own measured
+// width (never a wrong one). Sizes are never NaN.
+impl Eq for MeasureKey {}
+
+impl std::hash::Hash for MeasureKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.font.hash(state);
+        self.raster.hash(state);
+        self.size.to_bits().hash(state);
+        self.text.hash(state);
+    }
+}
+
+/// Cache-memoized measurement (perf plan item 6): returns the stored
+/// width on a hit; on a miss calls `measure()`, stores the result under
+/// `key`, and returns it. Extracted as a generic helper so the cache
+/// logic is unit-testable headlessly with a mock measurer — the real
+/// path needs a font + GL context. The stored value is exactly the
+/// measurer's return for that key, and `measure_text` is deterministic
+/// in (text, font, raster, scale), so a cached width always equals a
+/// fresh one (the fidelity gate verifies this empirically).
+fn measure_cached<K: std::hash::Hash + Eq, F: FnOnce() -> f32>(
+    map: &mut std::collections::HashMap<K, f32>,
+    key: K,
+    measure: F,
+) -> f32 {
+    if let Some(&w) = map.get(&key) {
+        return w;
+    }
+    let w = measure();
+    map.insert(key, w);
+    w
+}
 
 impl Renderer {
     pub async fn new(aspect: f32) -> Self {
@@ -224,6 +317,7 @@ impl Renderer {
             pending_bucket: None,
             cur_entry: Entry::Daytime,
             last_marquee: [(0.0, 0.0); 2],
+            text_widths: std::collections::HashMap::new(),
         }
     }
 
@@ -643,8 +737,8 @@ impl Renderer {
         let name_bottom_vh = bottom_vh - 8.0 / 100.0;
         let rise = ch.name_rise(now);
         let box_bottom = (1.0 - name_bottom_vh - rise) * CANVAS_H;
-        let m = self.measure(&self.name_font, size, name);
-        let x = (CANVAS_W - m.width) / 2.0;
+        let name_w = self.measured_width(FontId::Name, size, name);
+        let x = (CANVAS_W - name_w) / 2.0;
         let y = box_bottom - size * 1.2;
         let cam = self.text_cam(0.0, CANVAS_H);
         set_camera(&cam);
@@ -722,13 +816,13 @@ impl Renderer {
     /// Chip geometry: per group `(x, y_top, group_w, box_h, key_box_w)`.
     /// Shared by `draw_chips` and `chip_rects` so hit-testing matches
     /// what is drawn.
-    fn chip_layout(&self) -> [(f32, f32, f32, f32, f32); 2] {
+    fn chip_layout(&mut self) -> [(f32, f32, f32, f32, f32); 2] {
         let size = type_::CAPTION_SIZE_H * CANVAS_H;
-        let km0 = self.measure(&self.name_font, size, "Esc");
-        let dm0 = self.measure(&self.caption_font, size, "Back");
-        let km1 = self.measure(&self.name_font, size, "Enter");
-        let dm1 = self.measure(&self.caption_font, size, "Select");
-        chip_layout_from(km0.width, dm0.width, km1.width, dm1.width)
+        let km0 = self.measured_width(FontId::Name, size, "Esc");
+        let dm0 = self.measured_width(FontId::Caption, size, "Back");
+        let km1 = self.measured_width(FontId::Name, size, "Enter");
+        let dm1 = self.measured_width(FontId::Caption, size, "Select");
+        chip_layout_from(km0, dm0, km1, dm1)
     }
 
     /// Camera whose world space is the logical px band `[y0, y1]`
@@ -782,6 +876,29 @@ impl Renderer {
     fn measure(&self, font: &Font, size: f32, text: &str) -> TextDimensions {
         let raster = raster_px(size, self.rt_scale);
         measure_text(text, Some(font), raster, size / raster as f32)
+    }
+
+    /// Cached width (logical px) of a **static** label — the chip /
+    /// furniture measurement path of perf plan item 6. Repeated
+    /// (label, font, raster, size) requests hit
+    /// [`Renderer::text_widths`] and never re-enter `measure_text`;
+    /// see the field's doc for the boundedness argument (no eviction).
+    /// Labels must be `'static` — the whole cached vocabulary is:
+    /// literals, consts, chip fields, entry names. Dynamic labels
+    /// (track titles, marquee lines) keep using [`Renderer::measure`].
+    fn measured_width(&mut self, font_id: FontId, size: f32, text: &'static str) -> f32 {
+        let raster = raster_px(size, self.rt_scale);
+        let font = font_id.resolve(&self.name_font, &self.caption_font, &self.body_font);
+        measure_cached(
+            &mut self.text_widths,
+            MeasureKey {
+                font: font_id,
+                raster,
+                size,
+                text,
+            },
+            || measure_text(text, Some(font), raster, size / raster as f32).width,
+        )
     }
 
     /// Blit the 480×272 scene RT into the window at the letterboxed
@@ -867,7 +984,7 @@ impl Renderer {
 
     /// Projected rect (logical px) of a caption chip group, for click
     /// handling: (x, y, w, h) of the Back and Select groups.
-    pub fn chip_rects(&self) -> [(f32, f32, f32, f32); 2] {
+    pub fn chip_rects(&mut self) -> [(f32, f32, f32, f32); 2] {
         let l = self.chip_layout();
         [
             (l[0].0, l[0].1, l[0].2, l[0].3),
@@ -1228,7 +1345,7 @@ impl Renderer {
     /// Chip group geometry for an arbitrary chip list: per group
     /// `(x, y_top, group_w, box_h, key_box_w)` — the `chip_layout_from`
     /// pattern generalized (shared by draw + hit-test).
-    fn chip_layout_groups(&self, chips: &[npview::Chip]) -> Vec<(f32, f32, f32, f32, f32)> {
+    fn chip_layout_groups(&mut self, chips: &[npview::Chip]) -> Vec<(f32, f32, f32, f32, f32)> {
         let size = type_::CAPTION_SIZE_H * CANVAS_H;
         let pad_x = caption::PAD_X * CANVAS_W;
         let pad_y = caption::PAD_Y * CANVAS_H;
@@ -1236,8 +1353,8 @@ impl Renderer {
         let mut x = caption::EDGE_PAD * CANVAS_W;
         let mut out = Vec::with_capacity(chips.len());
         for c in chips {
-            let kw = self.measure(&self.name_font, size, c.key).width;
-            let dw = self.measure(&self.caption_font, size, c.desc).width;
+            let kw = self.measured_width(FontId::Name, size, c.key);
+            let dw = self.measured_width(FontId::Caption, size, c.desc);
             let key_w = (kw + 2.0 * pad_x).max(size);
             let h = chip_box_h(size, pad_y);
             let w = key_w + caption::GAP_KEY * CANVAS_W + dw;
@@ -1248,7 +1365,7 @@ impl Renderer {
     }
 
     /// Hit rects (logical px) for the caption chips.
-    pub fn np_chip_rects(&self, chips: &[npview::Chip]) -> Vec<(f32, f32, f32, f32)> {
+    pub fn np_chip_rects(&mut self, chips: &[npview::Chip]) -> Vec<(f32, f32, f32, f32)> {
         self.chip_layout_groups(chips)
             .into_iter()
             .map(|(x, y, w, h, _)| (x, y, w, h))
@@ -1259,9 +1376,9 @@ impl Renderer {
     /// the visual button `draw_empty_card` paints. Clicking it runs the
     /// import action exactly like the caption chip and the Space key; the
     /// web shell's `.empty` button is clickable for the same action.
-    pub fn empty_btn_rect(&self) -> (f32, f32, f32, f32) {
+    pub fn empty_btn_rect(&mut self) -> (f32, f32, f32, f32) {
         let cap = type_::CAPTION_SIZE_H * CANVAS_H;
-        let btn_w = self.measure(&self.name_font, cap, EMPTY_BTN).width;
+        let btn_w = self.measured_width(FontId::Name, cap, EMPTY_BTN);
         empty_card_layout(btn_w).btn
     }
 
@@ -1291,13 +1408,16 @@ impl Renderer {
     /// Letter-spaced centered text (CSS `letter-spacing`): macroquad has
     /// no tracking, so each glyph is drawn at its own advance plus the
     /// spacing. Approximation: per-glyph advances without kerning
-    /// (documented; the logos are short wordmarks).
+    /// (documented; the logos are short wordmarks). Per-glyph advances
+    /// go through the measurement cache ([`Renderer::measured_width`])
+    /// — the wordmarks are static, so each glyph measures once per
+    /// (size, raster).
     #[allow(clippy::too_many_arguments)] // text pass: font/style + placement params
     fn draw_tracked(
-        &self,
-        font: &Font,
+        &mut self,
+        font_id: FontId,
         size: f32,
-        text: &str,
+        text: &'static str,
         cx: f32,
         base_y: f32,
         alpha: f32,
@@ -1305,10 +1425,14 @@ impl Renderer {
         ls_em: f32,
     ) {
         let ls = ls_em * size;
-        let advs: Vec<f32> = text
-            .chars()
-            .map(|c| self.measure(font, size, &c.to_string()).width)
-            .collect();
+        let mut advs: Vec<f32> = Vec::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            let (head, tail) = rest.split_at(c.len_utf8());
+            advs.push(self.measured_width(font_id, size, head));
+            rest = tail;
+        }
+        let font = font_id.resolve(&self.name_font, &self.caption_font, &self.body_font);
         let n = advs.len();
         let total: f32 = advs.iter().sum::<f32>() + ls * (n.saturating_sub(1)) as f32;
         let mut x = cx - total / 2.0;
@@ -1325,9 +1449,9 @@ impl Renderer {
         let sub = type_::BODY_SIZE_H * CANVAS_H;
         let cap = type_::CAPTION_SIZE_H * CANVAS_H;
         let small = type_::SMALL_SIZE_H * CANVAS_H;
-        let sub_w = self.measure(&self.body_font, sub, EMPTY_SUB).width;
-        let btn_w = self.measure(&self.name_font, cap, EMPTY_BTN).width;
-        let hint_w = self.measure(&self.body_font, small, EMPTY_HINT).width;
+        let sub_w = self.measured_width(FontId::Body, sub, EMPTY_SUB);
+        let btn_w = self.measured_width(FontId::Name, cap, EMPTY_BTN);
+        let hint_w = self.measured_width(FontId::Body, small, EMPTY_HINT);
         let l = empty_card_layout(btn_w);
         let cam = self.text_cam(0.0, CANVAS_H);
         set_camera(&cam);
@@ -1336,7 +1460,7 @@ impl Renderer {
         // Web `.empty-logo` weight 700: the PoC asset set has no 700
         // cut — Semibold 600 stands in (documented approximation).
         self.draw_tracked(
-            &self.name_font,
+            FontId::Name,
             logo,
             EMPTY_LOGO,
             cx,
@@ -1425,7 +1549,7 @@ impl Renderer {
         self.draw_border_rect(l.card, caption_border(), p);
         let cx = CANVAS_W / 2.0;
         self.draw_tracked(
-            &self.name_font,
+            FontId::Name,
             logo,
             EMPTY_LOGO,
             cx,
@@ -3096,5 +3220,131 @@ mod tests {
     fn cover_rgba_rejects_garbage() {
         assert!(cover_rgba(b"this is not an image").is_none());
         assert!(cover_rgba(&[]).is_none());
+    }
+
+    // ---- perf item 6: text-measurement cache (headless) ------------------
+
+    /// Probe helper: one request through the generic cache with a
+    /// counter-style mock measurer (real measurement needs font + GL).
+    fn probe(
+        map: &mut std::collections::HashMap<MeasureKey, f32>,
+        key: MeasureKey,
+        measurements: &mut usize,
+        width: f32,
+    ) -> f32 {
+        measure_cached(map, key, || {
+            *measurements += 1;
+            width
+        })
+    }
+
+    fn key(font: FontId, raster: u16, size: f32, text: &'static str) -> MeasureKey {
+        MeasureKey { font, raster, size, text }
+    }
+
+    /// Hit/miss: N identical requests measure exactly once, and every
+    /// later request returns the stored width (never re-measures).
+    #[test]
+    fn measure_cache_measures_each_key_once() {
+        let mut map = std::collections::HashMap::new();
+        let mut n = 0;
+        for _ in 0..10 {
+            assert_eq!(
+                probe(&mut map, key(FontId::Name, 32, 4.08, "Esc"), &mut n, 11.5),
+                11.5
+            );
+        }
+        assert_eq!(n, 1, "10 identical requests must measure once");
+        assert_eq!(map.len(), 1);
+    }
+
+    /// Key distinctness: different label / font / raster / logical size
+    /// each get their own entry; a repeat of any of them hits and keeps
+    /// the original width (the mock's new value never surfaces).
+    #[test]
+    fn measure_cache_keys_are_distinct() {
+        let mut map = std::collections::HashMap::new();
+        let mut n = 0;
+        assert_eq!(probe(&mut map, key(FontId::Name, 32, 4.0, "Esc"), &mut n, 10.0), 10.0);
+        assert_eq!(probe(&mut map, key(FontId::Name, 32, 4.0, "Enter"), &mut n, 12.0), 12.0);
+        assert_eq!(probe(&mut map, key(FontId::Caption, 32, 4.0, "Esc"), &mut n, 14.0), 14.0);
+        assert_eq!(probe(&mut map, key(FontId::Name, 64, 4.0, "Esc"), &mut n, 16.0), 16.0);
+        assert_eq!(probe(&mut map, key(FontId::Name, 32, 8.0, "Esc"), &mut n, 18.0), 18.0);
+        // Repeats: hits — first stored width comes back, no new measurement.
+        assert_eq!(probe(&mut map, key(FontId::Name, 32, 4.0, "Esc"), &mut n, 99.0), 10.0);
+        assert_eq!(probe(&mut map, key(FontId::Caption, 32, 4.0, "Esc"), &mut n, 99.0), 14.0);
+        assert_eq!(n, 5);
+        assert_eq!(map.len(), 5);
+    }
+
+    /// Bounded growth: the entire static chip vocabulary — grid chips,
+    /// the NP idle/pending chip sets in every play/favourite state, the
+    /// import chip, the empty-card constants, the 16 channel names, and
+    /// both tracked-logo renders — fits in ≤ 60 entries at one raster
+    /// size. That is why the cache needs no eviction (distinct raster
+    /// sizes seen in a session multiply this by a small constant; see
+    /// `Renderer::text_widths`).
+    #[test]
+    fn measure_cache_bounded_by_static_chip_vocabulary() {
+        use crate::npview::NpView;
+        let mut map = std::collections::HashMap::new();
+        let mut n = 0;
+        let cap = type_::CAPTION_SIZE_H * CANVAS_H;
+        let body = type_::BODY_SIZE_H * CANVAS_H;
+        let small = type_::SMALL_SIZE_H * CANVAS_H;
+        let title = type_::TITLE_SIZE_H * CANVAS_H;
+        let logo_empty = title * empty::LOGO_SCALE;
+        let logo_update = title * update::LOGO_SCALE;
+        // Grid chips (chip_layout).
+        for (f, t) in [
+            (FontId::Name, "Esc"),
+            (FontId::Caption, "Back"),
+            (FontId::Name, "Enter"),
+            (FontId::Caption, "Select"),
+        ] {
+            probe(&mut map, key(f, 32, cap, t), &mut n, 1.0);
+        }
+        // NP chip sets: every playing/favourite/pending combination.
+        for playing in [true, false] {
+            for favourite in [true, false] {
+                for pending in [true, false] {
+                    let mut npv = NpView::new(0.0);
+                    npv.playing = playing;
+                    npv.favourite = favourite;
+                    npv.pending = pending;
+                    for c in npv.chips(0.0) {
+                        probe(&mut map, key(FontId::Name, 32, cap, c.key), &mut n, 1.0);
+                        probe(&mut map, key(FontId::Caption, 32, cap, c.desc), &mut n, 1.0);
+                    }
+                }
+            }
+        }
+        // Import chip + empty-card statics (hit rect + card draw).
+        for c in NpView::import_chips() {
+            probe(&mut map, key(FontId::Name, 32, cap, c.key), &mut n, 1.0);
+            probe(&mut map, key(FontId::Caption, 32, cap, c.desc), &mut n, 1.0);
+        }
+        probe(&mut map, key(FontId::Name, 32, cap, EMPTY_BTN), &mut n, 1.0);
+        probe(&mut map, key(FontId::Body, 32, body, EMPTY_SUB), &mut n, 1.0);
+        probe(&mut map, key(FontId::Body, 32, small, EMPTY_HINT), &mut n, 1.0);
+        // Channel names (draw_name).
+        for e in ALL_ENTRIES {
+            probe(&mut map, key(FontId::Name, 32, title, e.name()), &mut n, 1.0);
+        }
+        // Tracked-logo glyphs, both logo sizes (draw_empty_card + update).
+        for logo in [logo_empty, logo_update] {
+            let mut rest = EMPTY_LOGO;
+            while let Some(c) = rest.chars().next() {
+                let (head, tail) = rest.split_at(c.len_utf8());
+                probe(&mut map, key(FontId::Name, 32, logo, head), &mut n, 1.0);
+                rest = tail;
+            }
+        }
+        assert!(
+            map.len() <= 60,
+            "static chip vocabulary grew the cache to {} entries",
+            map.len()
+        );
+        assert_eq!(n, map.len(), "every entry must measure exactly once");
     }
 }
