@@ -1,0 +1,23 @@
+# Line-ending policy (added 2026-12-21: the frozen-engine integrity gate
+# failed on the first Windows CI checkout — core.autocrlf=true there
+# translates text files to CRLF, and crates/sensme-orig/tests/integrity.rs
+# hashes the vendored files' RAW bytes against the Phase 14 SHA-256 pins,
+# per AGENTS.md §4 "byte-pinned, never edited in place").
+
+# Frozen PSP engine: checkouts on every platform must reproduce the pinned
+# LF bytes exactly — git must never translate line endings here.
+crates/sensme-orig/** text eol=lf
+
+# Rust sources: byte-stable LF everywhere (also keeps cargo fmt/clippy
+# results platform-independent).
+*.rs text eol=lf
+
+# Shell/Python/Node scripts: LF (CRLF breaks shebangs on Linux/macOS/WSL).
+*.sh text eol=lf
+*.py text eol=lf
+*.mjs text eol=lf
+
+# Batch files are parsed by cmd.exe, which mis-parses LF-only scripts with
+# parenthesized blocks — ship them as CRLF on Windows checkouts (the blob
+# stays LF-normalized in the index).
+*.bat text eol=crlf
