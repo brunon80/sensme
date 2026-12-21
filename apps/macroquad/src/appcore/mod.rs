@@ -6,7 +6,7 @@
 //! current channel and Now-Playing queue, and the isolated playback component.
 //! Screens never touch the engine directly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -29,6 +29,14 @@ pub use picker::spawn_pick_folder;
 pub use playback::Playback;
 pub use settings::PersistedSettings;
 
+/// Track id → embedded album-art bytes, fetched on demand from the engine
+/// worker (`EngineCommand::ArtworkFor` → `EngineEvent::Artwork`) and
+/// drained by [`AppCore::poll`]. An empty slice means the file carries no
+/// art (never fabricated). The snapshot and queue carry metadata only, so
+/// resident artwork is O(on-screen cards), not O(library)
+/// (MEMORY_PERF_PLAN item 1).
+pub type ArtworkMap = HashMap<u64, Arc<[u8]>>;
+
 pub struct AppCore {
     tx_cmd: Sender<EngineCommand>,
     rx_evt: Receiver<EngineEvent>,
@@ -41,6 +49,15 @@ pub struct AppCore {
     pub now_playing: Vec<QueueEntry>,
     pub current_channel: Option<Entry>,
     pub playback: Playback,
+    /// Embedded album art per track id (id → art bytes), drained from the
+    /// worker on demand. The draw path resolves covers through this map;
+    /// ids it lacks (not yet arrived, or no art) draw the placeholder.
+    pub artwork: ArtworkMap,
+    /// Track ids already handed to [`AppCore::request_artwork`] — the
+    /// anti-spam guard: a track is fetched at most once per session (the
+    /// worker answers every request exactly once, and re-prefetching an
+    /// arrived id would be a pointless round-trip).
+    pub artwork_requested: HashSet<u64>,
     /// Cumulative engine error events (each failed track/operation).
     /// The UI folds these into the update state's failure counter.
     pub errors_seen: usize,
@@ -102,6 +119,8 @@ impl AppCore {
             now_playing: fallback_queue(),
             current_channel: None,
             playback: Playback::new(),
+            artwork: ArtworkMap::new(),
+            artwork_requested: HashSet::new(),
             errors_seen: 0,
             scan_requested,
             data_dir,
@@ -126,6 +145,11 @@ impl AppCore {
                     self.snapshot = snap;
                     snapshot_changed = true;
                 }
+                EngineEvent::Artwork(id, bytes) => {
+                    // On-demand art landed: keep it as a shared slice so
+                    // the draw path can hand it out without another copy.
+                    self.artwork.insert(id, Arc::from(bytes));
+                }
                 EngineEvent::Error(msg) => {
                     eprintln!("engine: {msg}");
                     self.status = EngineStatus::Error(msg);
@@ -134,6 +158,19 @@ impl AppCore {
             }
         }
         snapshot_changed
+    }
+
+    /// Request the engine worker to deliver one track's embedded album
+    /// art (on demand; the snapshot/queue carry metadata only). Anti-spam:
+    /// ids already fetched ([`AppCore::artwork`]) or already requested
+    /// ([`AppCore::artwork_requested`]) are ignored. Returns `true` when
+    /// a command was actually sent.
+    pub fn request_artwork(&mut self, id: u64) -> bool {
+        if self.artwork.contains_key(&id) || !self.artwork_requested.insert(id) {
+            return false;
+        }
+        let _ = self.tx_cmd.send(EngineCommand::ArtworkFor(id));
+        true
     }
 
     /// Track counts per grid entry (drives the real empty-channel path).
@@ -320,7 +357,6 @@ mod tests {
                 duration_ms: 1000,
                 modified_epoch: *mod_epoch,
                 channels: c,
-                artwork: Vec::new(),
             });
         }
         s
@@ -371,5 +407,30 @@ mod tests {
         // Position 1 in the old queue (track 2) now indexes track 3 — the
         // next one — which is what `Scene::rebind` preserves.
         assert_eq!(q[1].id, 3);
+    }
+
+    /// Item 1: the core boots with NO resident artwork — the snapshot and
+    /// queue are metadata-only, and art is fetched per id on demand
+    /// (`request_artwork` → worker → `poll()` drains `EngineEvent::Artwork`
+    /// into `artwork`). The anti-spam guard records every requested id, so
+    /// a second request for the same id is a no-op.
+    #[test]
+    fn core_boots_without_resident_artwork_and_guards_requests() {
+        let root = std::env::temp_dir().join(format!("mw-poc-artboot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut core = AppCore::new(root.clone(), None);
+        // Wait for the worker's initial (empty) snapshot publish.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline && !core.poll() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(core.artwork.is_empty(), "no artwork resident at boot");
+        assert!(core.artwork_requested.is_empty());
+        // The guard: first request sends, repeats do not.
+        assert!(core.request_artwork(1));
+        assert!(!core.request_artwork(1));
+        assert!(core.artwork_requested.contains(&1));
+        core.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -50,7 +50,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use macroquad::miniquad::conf::{AppleGfxApi, LinuxBackend, Platform as PlatformConf};
 use macroquad::prelude::*;
 
-use appcore::{AppCore, EngineStatus, QueueEntry, N_CHANNELS};
+use appcore::{AppCore, ArtworkMap, EngineStatus, QueueEntry, N_CHANNELS};
 use channels::{tod_for_hour, ChannelState, Entry, Phase};
 use npview::NpView;
 use options::{Action, OptionsState, Page, SettingKey, Settings as MenuSettings};
@@ -399,6 +399,9 @@ impl App {
             }
             self.scene.reset(self.queue.len(), self.sim_t);
             self.sync_membership();
+            // Item 1: prefetch the live card window's art so the first
+            // draw never waits on the worker.
+            prefetch_artwork(self, core);
             // PSP: entering a channel starts playback of its first track
             // ("music playback directly from channel selection"). The
             // transport state only flips on real start; a missing file
@@ -457,6 +460,9 @@ impl App {
         self.queue_entry = core.current_channel.unwrap_or(Entry::Shuffle);
         self.scene.reset(self.queue.len(), self.sim_t);
         self.sync_membership();
+        // Item 1: prefetch the live card window's art so the first draw
+        // never waits on the worker.
+        prefetch_artwork(self, core);
         // PSP: the boot opens already playing (autoplay policy may
         // block it — START retries, same as the web). A missing first
         // file evicts and the refreshed snapshot continues with the next.
@@ -679,17 +685,20 @@ async fn main() {
     if args.iter().any(|a| a == "--glinfo") {
         // glGetString only returns meaningful data after the first
         // swap-buffer (miniquad native/gl.rs note), so render a couple
-        // of frames first.
+        // of frames first. No engine in this mode: an empty artwork map
+        // (every card draws its placeholder).
+        let no_art = ArtworkMap::new();
         let mut app = App::new(false);
         for _ in 0..2 {
             app.sim_t += 16.7;
-            draw_frame(&mut app, &mut renderer);
+            draw_frame(&mut app, &mut renderer, &no_art);
             next_frame().await;
         }
         glinfo::print_gl_strings();
         return;
     }
     if args.iter().any(|a| a == "--bench") {
+        let no_art = ArtworkMap::new();
         let mut app = App::new(false);
         // `--bench np` benches the now-playing screen (Phase 8 furniture);
         // plain `--bench` benches the boot screen (channels grid).
@@ -705,7 +714,7 @@ async fn main() {
         for i in 0..frames {
             app.sim_t = (i as f64) * 16.7;
             app.scene.update(app.sim_t);
-            draw_frame(&mut app, &mut renderer);
+            draw_frame(&mut app, &mut renderer, &no_art);
             next_frame().await;
             let now = get_time();
             frame_times.push(now - prev);
@@ -766,6 +775,10 @@ async fn main() {
     let mut last_fit: Option<viewport::Fit> = None;
     let mut last_resize_t = f64::NEG_INFINITY;
     let mut last_np_pos = 0usize;
+    // Artwork-prefetch change guard (item 1): mirrors the last_fit-style
+    // guards — the live card window is re-prefetched only when the scene
+    // position or the staged candidate moves.
+    let mut last_win_key = (usize::MAX, None);
     loop {
         // Window close: macroquad drops this future; `AppCore::drop` is the
         // shutdown hook (worker joined, playback stopped, DB finalized).
@@ -846,6 +859,9 @@ async fn main() {
                     app.sync_membership();
                 }
             }
+            // Item 1: the queue just changed (snapshot refresh / eviction
+            // rebuild) — re-prefetch the live card window's art.
+            prefetch_artwork(&app, &mut core);
         }
         // Engine status → web UpdateState (App.tsx) + the boot-phase gate;
         // completion lands the fresh library from the empty screen on
@@ -1282,6 +1298,14 @@ async fn main() {
         // favourite toggle mirrors the persisted favourites set for the
         // current (confirmed) track (Phase 9).
         let np_pos = app.scene.pending.unwrap_or(app.scene.pos);
+        // Item 1: the window moved (navigation, auto-advance, eviction
+        // rebind) — re-prefetch its art so the first draw of a newly
+        // visible card never waits on the worker.
+        let win_key = (app.scene.pos, app.scene.pending);
+        if win_key != last_win_key {
+            last_win_key = win_key;
+            prefetch_artwork(&app, &mut core);
+        }
         app.npv.sync_pos(np_pos, app.sim_t);
         // Caption set follows the staged candidate (web parity: a pending
         // card swaps in the Confirm/Cancel/Prev/Next caption set).
@@ -1301,7 +1325,7 @@ async fn main() {
         }
         app.settle();
         app.update_backdrop(&mut renderer);
-        draw_frame(&mut app, &mut renderer);
+        draw_frame(&mut app, &mut renderer, &core.artwork);
         // Automation seam: SENSME_POC_BOOT_SHOT=/path.png exports the
         // rendered window once the now-playing screen is up (boot-parity
         // verification). Capture AFTER the blit, before the swap clears
@@ -1357,6 +1381,31 @@ fn press_chip_select(app: &mut App, core: &mut AppCore) {
 /// fallback entry in shot mode).
 fn current_entry(app: &App) -> Option<&QueueEntry> {
     app.queue.get(app.scene.pos % app.queue.len().max(1))
+}
+
+/// Prefetch the album art for the live card window — the current
+/// position −1 … +3, clamped to the queue bounds (the confirmed track,
+/// the one before it, and the next three candidates): every track whose
+/// id is neither in `core.artwork` (already arrived) nor in
+/// `core.artwork_requested` (in flight) gets an `ArtworkFor` command, so
+/// the first draw never waits on the worker. Called wherever the queue
+/// changes: channel entry, snapshot refresh, scene pos/pending change.
+/// Cheap no-ops once the window is covered (the guard sets absorb the
+/// repeats).
+fn prefetch_artwork(app: &App, core: &mut AppCore) {
+    let len = app.queue.len();
+    if len == 0 {
+        return;
+    }
+    let pos = app.scene.pending.unwrap_or(app.scene.pos);
+    let lo = pos.saturating_sub(1);
+    let hi = (pos + 3).min(len - 1);
+    if lo > hi {
+        return;
+    }
+    for q in &app.queue[lo..=hi] {
+        core.request_artwork(q.id);
+    }
 }
 
 /// Point-in-rect test for the logical-px hit rects (`chip_at`, the empty
@@ -1589,7 +1638,10 @@ fn page_name(p: Page) -> &'static str {
 }
 
 /// Render one frame: scene RT (np → scrim → grid) + letterbox blit.
-fn draw_frame(app: &mut App, renderer: &mut Renderer) {
+/// `artwork` is the on-demand art map drained by `AppCore::poll` (the
+/// shot/bench/glinfo modes pass an empty map — every card draws its
+/// placeholder, as before item 1).
+fn draw_frame(app: &mut App, renderer: &mut Renderer, artwork: &ArtworkMap) {
     let fit = viewport::fit(renderer.width, renderer.height);
     let water_t = get_time() as f32;
     let grid_on = app.screen == Screen::Channels;
@@ -1605,7 +1657,14 @@ fn draw_frame(app: &mut App, renderer: &mut Renderer) {
     if matches!(app.screen, Screen::Boot | Screen::Empty) && !app.scene.is_empty() {
         app.scene.clear_cards();
     }
-    renderer.draw_np(&app.scene, &app.queue, app.queue_entry, water_t, dim);
+    renderer.draw_np(
+        &app.scene,
+        &app.queue,
+        artwork,
+        app.queue_entry,
+        water_t,
+        dim,
+    );
     // Now-playing furniture (Phase 8): text block z 20 + dot grid,
     // drawn above the cards but BELOW the grid scrim (z 30) so the
     // grid-open dim + scrim apply to it (styles.css `.nowplaying.dim`
@@ -1723,6 +1782,9 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
     }
 
     let mut app = App::new(false);
+    // Shot mode has no engine: an empty artwork map — every card draws
+    // its placeholder cover, exactly as before the on-demand art change.
+    let no_art = ArtworkMap::new();
     let sim_t: f64 = match state.as_str() {
         // ---- now-playing (unchanged from Phase 2–5) ----
         "idle" => {
@@ -1889,7 +1951,6 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
                 album: String::new(),
                 duration_ms: 0,
                 channels: [false; N_CHANNELS],
-                artwork: Vec::new(),
             }];
             match state.as_str() {
                 // Mid-scroll phase: title at ~60% of its cycle (offset
@@ -1969,7 +2030,14 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
     if matches!(app.screen, Screen::Boot | Screen::Empty) && !app.scene.is_empty() {
         app.scene.clear_cards();
     }
-    renderer.draw_np(&app.scene, &app.queue, app.queue_entry, water_t, dim);
+    renderer.draw_np(
+        &app.scene,
+        &app.queue,
+        &no_art,
+        app.queue_entry,
+        water_t,
+        dim,
+    );
     if app.screen == Screen::NowPlaying || grid_on {
         renderer.draw_np_furniture(
             &app.npv,
@@ -2254,7 +2322,6 @@ mod tests {
                     c[i] = true;
                     c
                 },
-                artwork: Vec::new(),
             })
             .collect();
         app.scene.reset(3, 0.0);

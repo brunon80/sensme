@@ -52,8 +52,9 @@ pub struct Renderer {
     /// stays sharp on supersampled scene RTs).
     baked_rgba: std::collections::HashMap<&'static str, Vec<u8>>,
     /// Per-track album-art textures (track id → decoded cover), filled on
-    /// first draw from the queue entry's embedded bytes; tracks without art
-    /// draw the synthesized placeholder instead (see `placeholder`).
+    /// first draw from the on-demand artwork map (`AppCore::artwork`);
+    /// tracks whose art has not arrived / does not exist draw the
+    /// synthesized placeholder instead (see `placeholder`).
     cover_cache: std::collections::HashMap<u64, Texture2D>,
     /// Synthesized no-art placeholders, cached per carousel entry (the web
     /// shell caches its placeholder texture per entry the same way).
@@ -350,11 +351,14 @@ impl Renderer {
     /// ELEMENTS scale to `np_dim::SCALE` about the viewport center and
     /// fade to `np_dim::OPACITY` (UI_SPEC §1); the water/backdrop layer
     /// and the card reflections composited into it never dim (production
-    /// keeps them in the separate backdrop canvas layer).
+    /// keeps them in the separate backdrop canvas layer). `artwork` is
+    /// the on-demand art map (id → bytes) drained by `AppCore::poll` —
+    /// ids it lacks draw the placeholder cover (MEMORY_PERF_PLAN item 1).
     pub fn draw_np(
         &mut self,
         scene: &Scene,
         queue: &[crate::appcore::QueueEntry],
+        artwork: &crate::appcore::ArtworkMap,
         entry: Entry,
         t: f32,
         dim: f32,
@@ -397,7 +401,7 @@ impl Renderer {
         for st in scene.draw_order() {
             let f = refl_frame(&self.refl_cam, st);
             let alpha = (st.cur.opacity * 255.0) as u8;
-            let cover = self.cover_for(st.id, queue, entry);
+            let cover = self.cover_for(st.id, queue, artwork, entry);
             draw_mesh(&quad_mesh(f, alpha, &cover));
         }
 
@@ -431,31 +435,36 @@ impl Renderer {
                 self.card_cam.aspect,
                 scale,
             );
-            let cover = self.cover_for(st.id, queue, entry);
+            let cover = self.cover_for(st.id, queue, artwork, entry);
             draw_mesh(&quad_mesh(f, alpha, &cover));
         }
     }
 
     /// The card's cover texture: the file's embedded album art (decoded and
     /// cached per track id on first draw), or the synthesized placeholder
-    /// when the file carries none — web parity: NowPlaying falls back to its
-    /// placeholder card for tracks without embedded art.
+    /// when the art has not arrived yet (the on-demand fetch is in flight),
+    /// the file carries none, or the bytes are undecodable — web parity:
+    /// NowPlaying falls back to its placeholder card for tracks without
+    /// embedded art.
     fn cover_for(
         &mut self,
         st_id: usize,
         queue: &[crate::appcore::QueueEntry],
+        artwork: &crate::appcore::ArtworkMap,
         entry: Entry,
     ) -> Texture2D {
         if let Some(q) = queue.get(st_id) {
-            if !q.artwork.is_empty() {
-                if let Some(tex) = self.cover_cache.get(&q.id) {
-                    return tex.clone();
+            if let Some(bytes) = artwork.get(&q.id).map(|a| a.as_ref()) {
+                if !bytes.is_empty() {
+                    if let Some(tex) = self.cover_cache.get(&q.id) {
+                        return tex.clone();
+                    }
+                    if let Some(tex) = decode_cover(bytes) {
+                        self.cover_cache.insert(q.id, tex.clone());
+                        return tex;
+                    }
+                    // Undecodable bytes: fall through to the placeholder.
                 }
-                if let Some(tex) = decode_cover(&q.artwork) {
-                    self.cover_cache.insert(q.id, tex.clone());
-                    return tex;
-                }
-                // Undecodable bytes: fall through to the placeholder.
             }
         }
         self.placeholder_for(entry)

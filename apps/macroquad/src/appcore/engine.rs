@@ -7,6 +7,7 @@
 //! `load_pcm_streaming` path (AGENTS.md §11) and the frozen PSP classifier via
 //! `moodwave_psp_orig` — no second engine, no fabricated results.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -90,6 +91,22 @@ fn worker(
                     Ok(false) => {}
                     Err(e) => {
                         let _ = tx.send(EngineEvent::Error(format!("remove track {id}: {e}")));
+                    }
+                }
+            }
+            EngineCommand::ArtworkFor(id) => {
+                // On-demand art fetch (MEMORY_PERF_PLAN item 1): the
+                // snapshot and queue carry metadata only; the shell
+                // requests exactly the ids its cards need. A track that
+                // vanished between the snapshot and this request answers
+                // "no art" (empty payload), never an error — the race is
+                // harmless and the renderer shows its placeholder.
+                match lib.track_artwork(moodwave_core::models::TrackId(id)) {
+                    Ok(bytes) => {
+                        let _ = tx.send(EngineEvent::Artwork(id, bytes.unwrap_or_default()));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(EngineEvent::Error(format!("artwork {id}: {e}")));
                     }
                 }
             }
@@ -224,9 +241,22 @@ fn analyze_one(lib: &mut Library, track: &Track) -> Result<(), String> {
 }
 
 /// Read the whole library into a snapshot and send it to the UI.
+/// Metadata-only (MEMORY_PERF_PLAN item 1): one `all_tracks_meta` query
+/// (no artwork BLOBs) plus ONE `all_classifications` query joined in
+/// memory — the per-track `classification_for` N+1 loop is gone, and
+/// artwork never rides the snapshot (the shell fetches it on demand via
+/// `EngineCommand::ArtworkFor`).
 fn publish_snapshot(lib: &Library, tx: &Sender<EngineEvent>) {
-    let tracks = match lib.all_tracks() {
+    let tracks = match lib.all_tracks_meta() {
         Ok(t) => t,
+        Err(e) => {
+            let _ = tx.send(EngineEvent::Error(format!("snapshot: {e}")));
+            return;
+        }
+    };
+    // One pass over the classifications, keyed by track id.
+    let classes: HashMap<u64, ChannelScores> = match lib.all_classifications() {
+        Ok(v) => v.into_iter().map(|(id, ch)| (id.0, ch)).collect(),
         Err(e) => {
             let _ = tx.send(EngineEvent::Error(format!("snapshot: {e}")));
             return;
@@ -234,17 +264,17 @@ fn publish_snapshot(lib: &Library, tx: &Sender<EngineEvent>) {
     };
     let mut snap = LibrarySnapshot::default();
     for t in tracks {
-        let membership = match lib.classification_for(moodwave_core::models::TrackId(t.id.0)) {
-            Ok((_axes, channels)) => {
+        // Unclassified (e.g. an unsupported-rate file): a real library
+        // member that belongs to no classifier channel. Never fabricated.
+        let membership = match classes.get(&t.id.0) {
+            Some(ch) => {
                 let mut m = [false; N_CHANNELS];
-                for (i, s) in channels.scores.iter().enumerate().take(N_CHANNELS) {
+                for (i, s) in ch.scores.iter().enumerate().take(N_CHANNELS) {
                     m[i] = *s >= 0.5;
                 }
                 m
             }
-            // Unclassified (e.g. an unsupported-rate file): a real library
-            // member that belongs to no classifier channel. Never fabricated.
-            Err(_) => [false; N_CHANNELS],
+            None => [false; N_CHANNELS],
         };
         snap.tracks.push(ClassifiedTrack {
             id: t.id.0,
@@ -253,7 +283,6 @@ fn publish_snapshot(lib: &Library, tx: &Sender<EngineEvent>) {
             artist: t.artist.clone().unwrap_or_default(),
             album: t.album.clone().unwrap_or_default(),
             duration_ms: t.duration_ms,
-            artwork: t.artwork.clone().unwrap_or_default(),
             modified_epoch: t.modified_epoch,
             channels: membership,
         });
@@ -487,18 +516,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The snapshot carries each track's embedded artwork bytes (empty =
-    /// none): the renderer decodes them for the now-playing cards and falls
-    /// back to the placeholder cover when absent.
+    /// The snapshot is metadata-only (MEMORY_PERF_PLAN item 1):
+    /// `ClassifiedTrack` carries NO artwork field — a track stored WITH
+    /// embedded art publishes its tags + channel membership, and the art
+    /// simply is not on the wire (compile-time proof: the field does not
+    /// exist). Membership still flows: stored scores >= 0.5 become
+    /// channel members, below-threshold scores and unclassified tracks
+    /// stay all-false.
     #[test]
-    fn publish_snapshot_carries_artwork() {
+    fn publish_snapshot_is_metadata_only_and_membership_flows() {
         let mut lib = Library::open_in_memory().unwrap();
         let t = moodwave_core::models::Track {
             id: moodwave_core::models::TrackId(0),
             path: "/m/art.mp3".into(),
-            title: None,
-            artist: None,
-            album: None,
+            title: Some("Title".into()),
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
             genre: None,
             year: None,
             duration_ms: 1,
@@ -506,16 +539,129 @@ mod tests {
             modified_epoch: 1,
             artwork: Some(b"art-bytes".to_vec()),
         };
-        lib.upsert_track(&t).expect("upsert");
+        let id = lib.upsert_track(&t).expect("upsert");
+        // A second, unclassified track: a real library member with no
+        // channels (never fabricated).
+        let mut plain = t.clone();
+        plain.path = "/m/plain.mp3".into();
+        plain.title = None;
+        plain.artwork = None;
+        let id_plain = lib.upsert_track(&plain).expect("upsert plain");
+
+        // Classification: 1.0 → member, 0.49 → not (< 0.5 threshold).
+        let axes = moodwave_core::models::ToneAxes {
+            scores: [0.0; 12],
+            weights_version: "w".into(),
+        };
+        let mut scores = [0.0f32; N_CHANNELS];
+        scores[0] = 1.0;
+        scores[1] = 0.49;
+        let channels = moodwave_core::models::ChannelScores {
+            scores,
+            weights_version: "w".into(),
+        };
+        lib.store_classification(id, &axes, &channels)
+            .expect("store");
+
         let (tx, rx) = mpsc::channel();
         publish_snapshot(&lib, &tx);
-        let snap = drain(&rx)
+        let events = drain(&rx);
+        assert!(
+            !events.iter().any(|e| matches!(e, EngineEvent::Error(_))),
+            "unexpected errors: {events:?}"
+        );
+        let snap = events
             .into_iter()
             .find_map(|e| match e {
                 EngineEvent::Snapshot(s) => Some(s),
                 _ => None,
             })
             .expect("snapshot");
-        assert_eq!(snap.tracks[0].artwork, b"art-bytes");
+        assert_eq!(snap.tracks.len(), 2);
+        let art_track = snap
+            .tracks
+            .iter()
+            .find(|t| t.id == id.0)
+            .expect("art track");
+        assert_eq!(art_track.path, "/m/art.mp3");
+        assert_eq!(art_track.title, "Title");
+        assert_eq!(art_track.artist, "Artist");
+        assert_eq!(art_track.album, "Album");
+        assert!(art_track.channels[0], "score 1.0 >= 0.5 is a member");
+        assert!(!art_track.channels[1], "score 0.49 < 0.5 is not");
+        assert!(art_track.channels[2..].iter().all(|&m| !m));
+        let plain = snap
+            .tracks
+            .iter()
+            .find(|t| t.id == id_plain.0)
+            .expect("plain track");
+        assert_eq!(plain.title, "", "missing tags default to empty");
+        assert!(plain.channels.iter().all(|&m| !m));
+    }
+
+    /// `ArtworkFor` round-trip through the worker thread (item 1): a
+    /// track stored with embedded art answers with its exact bytes; a
+    /// track without art answers with an empty Vec (never fabricated —
+    /// the renderer falls back to its placeholder cover).
+    #[test]
+    fn worker_artwork_for_roundtrip() {
+        let root = scratch("artwork-for");
+        let db = root.join("library.db");
+        let (id_art, id_plain) = {
+            let mut lib = Library::open(&db).expect("open lib");
+            let mut t = moodwave_core::models::Track {
+                id: moodwave_core::models::TrackId(0),
+                path: "/m/art.mp3".into(),
+                title: None,
+                artist: None,
+                album: None,
+                genre: None,
+                year: None,
+                duration_ms: 1,
+                size_bytes: 1,
+                modified_epoch: 1,
+                artwork: Some(b"\x89PNG-art".to_vec()),
+            };
+            let id_art = lib.upsert_track(&t).expect("upsert art");
+            t.path = "/m/plain.mp3".into();
+            t.artwork = None;
+            let id_plain = lib.upsert_track(&t).expect("upsert plain");
+            (id_art, id_plain)
+        };
+
+        let (tx_cmd, rx_cmd) = mpsc::channel();
+        let (tx_evt, rx_evt) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = spawn(db.clone(), Arc::clone(&cancel), rx_cmd, tx_evt);
+
+        tx_cmd
+            .send(EngineCommand::ArtworkFor(id_art.0))
+            .expect("send artwork");
+        tx_cmd
+            .send(EngineCommand::ArtworkFor(id_plain.0))
+            .expect("send artwork");
+
+        // Collect both answers (bounded).
+        let mut art: Option<Vec<u8>> = None;
+        let mut plain: Option<Vec<u8>> = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && (art.is_none() || plain.is_none()) {
+            for ev in drain(&rx_evt) {
+                if let EngineEvent::Artwork(id, bytes) = ev {
+                    if id == id_art.0 {
+                        art = Some(bytes);
+                    } else if id == id_plain.0 {
+                        plain = Some(bytes);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(art.as_deref(), Some(&b"\x89PNG-art"[..]));
+        assert_eq!(plain.as_deref(), Some(&[][..]));
+
+        tx_cmd.send(EngineCommand::Shutdown).expect("send shutdown");
+        worker.join().expect("worker joins");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

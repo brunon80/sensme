@@ -15,7 +15,10 @@ use crate::channels::Entry;
 pub const N_CHANNELS: usize = 13;
 
 /// Display-ready, classified view of one library track. Built by the engine
-/// worker from the SQLite `tracks` + `classifications` tables.
+/// worker from the SQLite `tracks` + `classifications` tables. Metadata
+/// only: embedded album art is NOT carried here — the shell fetches it on
+/// demand per track (`EngineCommand::ArtworkFor` → `EngineEvent::Artwork`)
+/// so resident artwork stays O(on-screen cards), not O(library).
 #[derive(Debug, Clone)]
 pub struct ClassifiedTrack {
     pub id: u64,
@@ -30,9 +33,6 @@ pub struct ClassifiedTrack {
     /// Channel membership, ordered to match `Channel::ALL` / `CHANNEL_HUES`.
     /// `true` = the frozen engine classified this track into that channel.
     pub channels: [bool; N_CHANNELS],
-    /// Embedded album-art bytes (JPEG/PNG verbatim); empty when the file
-    /// carries no art — the renderer then draws the placeholder cover.
-    pub artwork: Vec<u8>,
 }
 
 /// The full classified library, as observed by the UI. One copy lives in the
@@ -58,7 +58,9 @@ impl LibrarySnapshot {
 }
 
 /// One entry in the Now-Playing queue: a classified track plus the playback
-/// path. The queue is the real, channel-filtered library slice.
+/// path. The queue is the real, channel-filtered library slice. Like
+/// [`ClassifiedTrack`] it carries no artwork bytes — the renderer resolves
+/// covers through the on-demand artwork map (`AppCore::artwork`).
 #[derive(Debug, Clone)]
 pub struct QueueEntry {
     pub id: u64,
@@ -69,8 +71,6 @@ pub struct QueueEntry {
     /// Duration in milliseconds (from the stored tag row).
     pub duration_ms: u64,
     pub channels: [bool; N_CHANNELS],
-    /// Embedded album-art bytes (JPEG/PNG verbatim); empty = placeholder.
-    pub artwork: Vec<u8>,
 }
 
 impl QueueEntry {
@@ -83,7 +83,6 @@ impl QueueEntry {
             album: t.album.clone(),
             duration_ms: t.duration_ms,
             channels: t.channels,
-            artwork: t.artwork.clone(),
         }
     }
 }
@@ -112,6 +111,11 @@ pub enum EngineStatus {
 pub enum EngineEvent {
     Status(EngineStatus),
     Snapshot(LibrarySnapshot),
+    /// Embedded album-art bytes for one track, answered to an
+    /// [`EngineCommand::ArtworkFor`]. The `Vec` is EMPTY when the file
+    /// carries no art — never fabricated; the renderer draws its
+    /// placeholder cover for empty/absent bytes.
+    Artwork(u64, Vec<u8>),
     Error(String),
 }
 
@@ -130,6 +134,9 @@ pub enum EngineCommand {
     /// The library holds references, never copies, so a vanished file removes
     /// the track instead of leaving a dangling reference.
     RemoveTrack { id: u64 },
+    /// Deliver one track's embedded album art (on demand; the snapshot and
+    /// queue carry metadata only). Answered with [`EngineEvent::Artwork`].
+    ArtworkFor(u64),
     /// Stop the worker (app shutdown).
     Shutdown,
 }
@@ -168,7 +175,6 @@ pub fn fallback_queue() -> Vec<QueueEntry> {
         album: album.to_string(),
         duration_ms: 0,
         channels: [false; N_CHANNELS],
-        artwork: Vec::new(),
     };
     vec![
         mk(
@@ -263,7 +269,6 @@ mod tests {
             duration_ms: 0,
             modified_epoch: 0,
             channels: [false; N_CHANNELS],
-            artwork: Vec::new(),
         };
         t.channels[0] = true; // energetic
         snap.tracks.push(t.clone());
