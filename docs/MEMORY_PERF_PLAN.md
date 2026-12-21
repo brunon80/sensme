@@ -303,6 +303,12 @@ GL + X11 + fonts + tokio + rodio + SQLite + ≤2 backdrop crops + tiles + RTs).
 Windows hardware-GL numbers will differ; every structural bound below is
 platform-independent.
 
+**Operator verification (2026-12-21, Windows, real 311-track library):**
+post-fix build measured at 241 MB working set fullscreen; after the cover-
+prefetch fix (`ec043de`, whole-visible-stack window instead of a fixed
+numeric one) every card in the drawn stack loads its cover, and the
+operator reports the app running ~4× lighter than before this work.
+
 ### 9.2 Structural bounds (the platform-independent wins)
 
 | Quantity | Before | After |
