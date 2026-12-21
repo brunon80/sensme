@@ -182,6 +182,42 @@ impl Library {
             .map_err(|e| CoreError::Storage(e.to_string()))
     }
 
+    /// Metadata-only variant of [`Library::all_tracks`]: same rows, same
+    /// ordering by id, but the SELECT omits the `artwork` BLOB column —
+    /// every returned `Track` carries `artwork: None`. Shells that display
+    /// metadata first and fetch art on demand (via
+    /// [`Library::track_artwork`]) use this to keep a whole-library
+    /// snapshot O(metadata) instead of O(artwork bytes).
+    pub fn all_tracks_meta(&self) -> Result<Vec<Track>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, path, title, artist, album, genre, year, duration_ms, size_bytes, modified_epoch FROM tracks ORDER BY id")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], row_to_track_meta)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
+    /// One track's embedded album-art BLOB: `Some(bytes)` when the file
+    /// carries art, `None` when the `artwork` column is NULL **or the
+    /// track does not exist** (a vanished track is "no art", never an
+    /// error — shells race eviction against in-flight art requests).
+    pub fn track_artwork(&self, id: TrackId) -> Result<Option<Vec<u8>>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT artwork FROM tracks WHERE id = ?1")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![id.0 as i64], |r| r.get::<_, Option<Vec<u8>>>(0))
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        match rows.next() {
+            Some(r) => r.map_err(|e| CoreError::Storage(e.to_string())),
+            None => Ok(None),
+        }
+    }
+
     // --- analyses ---
 
     /// Store (replacing any previous) analysis for a track.
@@ -293,6 +329,37 @@ impl Library {
             })
     }
 
+    /// Every stored classification in ONE query — `(track_id,
+    /// ChannelScores)` ordered by track id, the channel blob parsed
+    /// exactly like [`Library::classification_for`]. Replaces the
+    /// per-track `classification_for` loop when a shell needs the whole
+    /// library's channel membership (N+1 queries → 1); the axis scores
+    /// are not read (membership needs only the channel scores), and the
+    /// returned `ChannelScores` — scores and `weights_version` — match
+    /// `classification_for`'s channel component for the same rows.
+    pub fn all_classifications(&self) -> Result<Vec<(TrackId, ChannelScores)>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT track_id, weights_version, channel_scores FROM classifications ORDER BY track_id")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let track_id = r.get::<_, i64>(0)? as u64;
+                let weights_version: String = r.get(1)?;
+                let channel_blob: Vec<u8> = r.get(2)?;
+                Ok((
+                    TrackId(track_id),
+                    ChannelScores {
+                        scores: blob_to_f32_array(&channel_blob),
+                        weights_version,
+                    },
+                ))
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
     /// Delete every track, analysis, and classification from the library
     /// (schema is kept). Used to rebuild the library with a different
     /// analysis engine.
@@ -323,6 +390,25 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         size_bytes: r.get::<_, i64>(8)? as u64,
         modified_epoch: r.get(9)?,
         artwork: r.get(10)?,
+    })
+}
+
+/// Row mapper for the metadata-only SELECT ([`Library::all_tracks_meta`]):
+/// identical to [`row_to_track`] minus the artwork BLOB column — the
+/// column is not read at all, so `artwork` is always `None`.
+fn row_to_track_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
+    Ok(Track {
+        id: TrackId(r.get::<_, i64>(0)? as u64),
+        path: r.get(1)?,
+        title: r.get(2)?,
+        artist: r.get(3)?,
+        album: r.get(4)?,
+        genre: r.get(5)?,
+        year: r.get::<_, Option<i64>>(6)?.map(|y| y as u16),
+        duration_ms: r.get::<_, i64>(7)? as u64,
+        size_bytes: r.get::<_, i64>(8)? as u64,
+        modified_epoch: r.get(9)?,
+        artwork: None,
     })
 }
 
@@ -559,6 +645,111 @@ mod tests {
         t.artwork = None;
         lib.upsert_track(&t).unwrap();
         assert_eq!(lib.track_by_id(id).unwrap().artwork, None);
+    }
+
+    /// `all_tracks_meta` is the metadata-only `all_tracks`: same rows in
+    /// the same id order with identical metadata, but the artwork BLOB
+    /// column is never read (every row carries `artwork: None`).
+    #[test]
+    fn all_tracks_meta_carries_metadata_never_artwork() {
+        let mut lib = Library::open_in_memory().unwrap();
+        let mut with_art = sample_track("/m/meta-a.mp3");
+        with_art.artwork = Some(b"png-bytes".to_vec());
+        lib.upsert_track(&with_art).unwrap();
+        lib.upsert_track(&sample_track("/m/meta-b.mp3")).unwrap();
+
+        let metas = lib.all_tracks_meta().unwrap();
+        assert_eq!(metas.len(), 2);
+        // Ordering by id, as `all_tracks`.
+        assert!(metas[0].id.0 < metas[1].id.0);
+        // Metadata identical to the full rows …
+        let full = lib.all_tracks().unwrap();
+        for (m, f) in metas.iter().zip(full.iter()) {
+            assert_eq!(m.id, f.id);
+            assert_eq!(m.path, f.path);
+            assert_eq!(m.title, f.title);
+            assert_eq!(m.artist, f.artist);
+            assert_eq!(m.album, f.album);
+            assert_eq!(m.genre, f.genre);
+            assert_eq!(m.year, f.year);
+            assert_eq!(m.duration_ms, f.duration_ms);
+            assert_eq!(m.size_bytes, f.size_bytes);
+            assert_eq!(m.modified_epoch, f.modified_epoch);
+        }
+        // … artwork never present, even for the row that has it.
+        assert!(metas.iter().all(|t| t.artwork.is_none()));
+    }
+
+    /// `track_artwork`: single-BLOB fetch — the stored bytes when the
+    /// file carries art, `None` when the column is NULL or the track is
+    /// gone (a vanished track is "no art", never an error).
+    #[test]
+    fn track_artwork_fetches_one_blob_or_none() {
+        let mut lib = Library::open_in_memory().unwrap();
+        let mut with_art = sample_track("/m/single-art.mp3");
+        with_art.artwork = Some(b"\x89PNG-fake".to_vec());
+        let id_art = lib.upsert_track(&with_art).unwrap();
+        let id_plain = lib
+            .upsert_track(&sample_track("/m/single-plain.mp3"))
+            .unwrap();
+
+        assert_eq!(
+            lib.track_artwork(id_art).unwrap().as_deref(),
+            Some(&b"\x89PNG-fake"[..])
+        );
+        assert_eq!(lib.track_artwork(id_plain).unwrap(), None);
+        // Unknown id: no row → no art (never an error).
+        assert_eq!(lib.track_artwork(TrackId(u64::MAX)).unwrap(), None);
+    }
+
+    /// `all_classifications` (one query) must match the per-track
+    /// `classification_for` results for the same rows: same ids, same
+    /// scores, same weights version, ordered by track id; unclassified
+    /// tracks are simply absent.
+    #[test]
+    fn all_classifications_matches_per_track_queries() {
+        let mut lib = Library::open_in_memory().unwrap();
+        let id_a = lib.upsert_track(&sample_track("/m/ac-a.mp3")).unwrap();
+        let id_b = lib.upsert_track(&sample_track("/m/ac-b.mp3")).unwrap();
+        let id_unclassified = lib.upsert_track(&sample_track("/m/ac-none.mp3")).unwrap();
+        let axes_a = ToneAxes {
+            scores: [0.1; 12],
+            weights_version: "wA".into(),
+        };
+        let ch_a = ChannelScores {
+            scores: [
+                0.9, 0.0, 0.5, 1.0, 0.25, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ],
+            weights_version: "wA".into(),
+        };
+        let axes_b = ToneAxes {
+            scores: [0.2; 12],
+            weights_version: "wB".into(),
+        };
+        let ch_b = ChannelScores {
+            scores: [0.0; 13],
+            weights_version: "wB".into(),
+        };
+        lib.store_classification(id_a, &axes_a, &ch_a).unwrap();
+        lib.store_classification(id_b, &axes_b, &ch_b).unwrap();
+
+        let all = lib.all_classifications().unwrap();
+        assert_eq!(all.len(), 2, "unclassified track must be absent");
+        assert_eq!(all[0].0, id_a);
+        assert_eq!(all[1].0, id_b);
+        // Byte-for-byte parity with the per-track queries.
+        let (_axes, per_a) = lib.classification_for(id_a).unwrap();
+        let (_axes, per_b) = lib.classification_for(id_b).unwrap();
+        assert_eq!(all[0].1, per_a);
+        assert_eq!(all[1].1, per_b);
+        assert_eq!(all[0].1.weights_version, "wA");
+        assert_eq!(all[1].1.weights_version, "wB");
+        // The unclassified track has no entry and still errors per-track.
+        assert!(!all.iter().any(|(id, _)| *id == id_unclassified));
+        assert!(lib.classification_for(id_unclassified).is_err());
+        // Empty library → empty result.
+        lib.clear_all().unwrap();
+        assert!(lib.all_classifications().unwrap().is_empty());
     }
 
     #[test]
