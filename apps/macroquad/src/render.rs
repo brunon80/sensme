@@ -3468,27 +3468,29 @@ mod tests {
 
     /// Synthetic gradient JPEG (the encoder gets real data to chew on).
     fn make_test_jpeg(w: u32, h: u32) -> Vec<u8> {
-        let img = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_fn(
-            w,
-            h,
-            |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]),
-        ));
+        let img = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_fn(w, h, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        }));
         let mut bytes = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
-            .expect("jpeg encode in test");
+        img.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Jpeg,
+        )
+        .expect("jpeg encode in test");
         bytes
     }
 
     /// Synthetic gradient PNG (lossless: dimensions survive exactly).
     fn make_test_png(w: u32, h: u32) -> Vec<u8> {
-        let img = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_fn(
-            w,
-            h,
-            |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]),
-        ));
+        let img = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_fn(w, h, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        }));
         let mut bytes = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
-            .expect("png encode in test");
+        img.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("png encode in test");
         bytes
     }
 
@@ -3535,7 +3537,12 @@ mod tests {
     }
 
     fn key(font: FontId, raster: u16, size: f32, text: &'static str) -> MeasureKey {
-        MeasureKey { font, raster, size, text }
+        MeasureKey {
+            font,
+            raster,
+            size,
+            text,
+        }
     }
 
     /// Hit/miss: N identical requests measure exactly once, and every
@@ -3561,14 +3568,35 @@ mod tests {
     fn measure_cache_keys_are_distinct() {
         let mut map = std::collections::HashMap::new();
         let mut n = 0;
-        assert_eq!(probe(&mut map, key(FontId::Name, 32, 4.0, "Esc"), &mut n, 10.0), 10.0);
-        assert_eq!(probe(&mut map, key(FontId::Name, 32, 4.0, "Enter"), &mut n, 12.0), 12.0);
-        assert_eq!(probe(&mut map, key(FontId::Caption, 32, 4.0, "Esc"), &mut n, 14.0), 14.0);
-        assert_eq!(probe(&mut map, key(FontId::Name, 64, 4.0, "Esc"), &mut n, 16.0), 16.0);
-        assert_eq!(probe(&mut map, key(FontId::Name, 32, 8.0, "Esc"), &mut n, 18.0), 18.0);
+        assert_eq!(
+            probe(&mut map, key(FontId::Name, 32, 4.0, "Esc"), &mut n, 10.0),
+            10.0
+        );
+        assert_eq!(
+            probe(&mut map, key(FontId::Name, 32, 4.0, "Enter"), &mut n, 12.0),
+            12.0
+        );
+        assert_eq!(
+            probe(&mut map, key(FontId::Caption, 32, 4.0, "Esc"), &mut n, 14.0),
+            14.0
+        );
+        assert_eq!(
+            probe(&mut map, key(FontId::Name, 64, 4.0, "Esc"), &mut n, 16.0),
+            16.0
+        );
+        assert_eq!(
+            probe(&mut map, key(FontId::Name, 32, 8.0, "Esc"), &mut n, 18.0),
+            18.0
+        );
         // Repeats: hits — first stored width comes back, no new measurement.
-        assert_eq!(probe(&mut map, key(FontId::Name, 32, 4.0, "Esc"), &mut n, 99.0), 10.0);
-        assert_eq!(probe(&mut map, key(FontId::Caption, 32, 4.0, "Esc"), &mut n, 99.0), 14.0);
+        assert_eq!(
+            probe(&mut map, key(FontId::Name, 32, 4.0, "Esc"), &mut n, 99.0),
+            10.0
+        );
+        assert_eq!(
+            probe(&mut map, key(FontId::Caption, 32, 4.0, "Esc"), &mut n, 99.0),
+            14.0
+        );
         assert_eq!(n, 5);
         assert_eq!(map.len(), 5);
     }
@@ -3621,11 +3649,26 @@ mod tests {
             probe(&mut map, key(FontId::Caption, 32, cap, c.desc), &mut n, 1.0);
         }
         probe(&mut map, key(FontId::Name, 32, cap, EMPTY_BTN), &mut n, 1.0);
-        probe(&mut map, key(FontId::Body, 32, body, EMPTY_SUB), &mut n, 1.0);
-        probe(&mut map, key(FontId::Body, 32, small, EMPTY_HINT), &mut n, 1.0);
+        probe(
+            &mut map,
+            key(FontId::Body, 32, body, EMPTY_SUB),
+            &mut n,
+            1.0,
+        );
+        probe(
+            &mut map,
+            key(FontId::Body, 32, small, EMPTY_HINT),
+            &mut n,
+            1.0,
+        );
         // Channel names (draw_name).
         for e in ALL_ENTRIES {
-            probe(&mut map, key(FontId::Name, 32, title, e.name()), &mut n, 1.0);
+            probe(
+                &mut map,
+                key(FontId::Name, 32, title, e.name()),
+                &mut n,
+                1.0,
+            );
         }
         // Tracked-logo glyphs, both logo sizes (draw_empty_card + update).
         for logo in [logo_empty, logo_update] {

@@ -1523,7 +1523,12 @@ mod tests {
     fn water_uniform_contracts_match_across_languages() {
         let variants = [
             ("baseline", WATER_FRAG_GLSL, WATER_MSL, water_uniforms()),
-            ("xfade", WATER_FRAG_GLSL_XFADE, WATER_MSL_XFADE, water_uniforms_xfade()),
+            (
+                "xfade",
+                WATER_FRAG_GLSL_XFADE,
+                WATER_MSL_XFADE,
+                water_uniforms_xfade(),
+            ),
         ];
         for (label, frag_src, msl_src, descs) in variants {
             let glsl = parse_glsl_uniforms(frag_src);
@@ -1573,7 +1578,12 @@ mod tests {
             }
             for (i, d) in descs.iter().enumerate() {
                 assert_eq!(msl[3 + i].0, d.name, "{label}: MSL custom order");
-                assert_eq!(msl[3 + i].2, d.array_count, "{label}: MSL array count {}", d.name);
+                assert_eq!(
+                    msl[3 + i].2,
+                    d.array_count,
+                    "{label}: MSL array count {}",
+                    d.name
+                );
             }
         }
     }
