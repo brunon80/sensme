@@ -364,6 +364,290 @@ pub fn load_water_material() -> Material {
 }
 
 // ---------------------------------------------------------------------------
+// Crossfade water material (MEMORY_PERF_PLAN item 2)
+// ---------------------------------------------------------------------------
+//
+// The water program plus the GPU crossfade: a second backdrop sampler
+// (`uBackB`, the fade target) and `uMix`; every backdrop sample routes
+// through `backAt`, which at `uMix = 0` is exactly the baseline sample
+// (`mix(a, b, 0) == a` — verified: captures with the target bound to the
+// visible texture AND to the white texture are byte-identical).
+//
+// Why this is a SEPARATE material instead of a modified baseline: the
+// extra sampler/mix changes the fragment program's codegen on llvmpipe
+// (software GL) — even a semantically neutral edit (wrapping the
+// baseline fetch in a `backAt` helper, no second texture at all) flips
+// ~0.3% of water pixels by +1 LSB against the frozen baselines
+// (measured 2026-12-21: the helper-only and full-mix variants produce
+// the identical diff pattern at uMix = 0, so the artifact is program
+// structure — instruction scheduling/contraction — not blend math).
+// Non-fade frames therefore draw with the untouched baseline material
+// (byte-identical on every backend); the crossfade material runs only
+// while a fade is in flight, where its f32 mix replaces the old CPU
+// blend (R4: ~2.5 GB of per-frame allocation + upload per channel
+// switch at fullscreen bucket 4). The `xfade25/50/75` shot states
+// quantify the mix difference: the CPU blend rounded to u8 before the
+// water shader sampled it; the GPU mix blends in f32 and quantizes
+// once, at the render-target write — ±1 LSB on boundary pixels.
+
+pub const WATER_FRAG_GLSL_XFADE: &str = r#"#version 100
+precision highp float;
+uniform sampler2D Texture;
+uniform sampler2D uCards;      // album-card reflection layer (premultiplied)
+uniform sampler2D uBackB;      // crossfade-target backdrop (item 2 GPU mix)
+uniform float uW, uH, uWaterY, uT;
+uniform vec4 uWaves[6];        // kx, ky, speed, amp (amps sum to 1)
+uniform float uAmpNear, uAmpFar;
+uniform float uCompress, uFreqGrow;
+uniform float uOpacNear, uOpacFar;
+uniform float uNormalNear, uNormalFar;
+uniform float uSpecPow, uSpecAmp;
+uniform float uBlurNear, uBlurFar;
+uniform float uMix;            // crossfade mix 0..1 (0 = Texture only)
+
+vec4 cardAt(vec2 uv) { return texture2D(uCards, uv); }
+
+// Backdrop sample mixed A→B (MEMORY_PERF_PLAN item 2): uMix = 0
+// reproduces the verbatim port exactly (mix(a, b, 0) == a). The mix
+// stays f32 — same as the web shell's globalAlpha crossfade
+// (ui/scene.ts) — and quantizes once at the render-target write.
+// Measured vs the old CPU blend (xfade25/50/75 gate): ±1 LSB on
+// boundary pixels (the CPU blend rounded to u8 per texel BEFORE the
+// water math sampled it; pre-quantizing in the shader was tried and
+// measured WORSE — ±1 on more pixels, max delta 2 — llvmpipe's
+// rounding does not compose that way).
+vec4 backAt(vec2 uv) {
+  return mix(texture2D(Texture, uv), texture2D(uBackB, uv), uMix);
+}
+
+float waveH(vec2 p) {
+  float s = 0.0;
+  for (int i = 0; i < 6; i++) {
+    s += uWaves[i].w * sin(dot(uWaves[i].xy, p) - uWaves[i].z * uT);
+  }
+  return s;
+}
+
+vec2 wcoord(vec2 p, float d) {
+  return vec2(p.x * (1.0 + 0.5 * d), p.y * (1.0 + uFreqGrow * d));
+}
+
+float waveAt(vec2 p, float d) {
+  return waveH(wcoord(p, d));
+}
+
+void main() {
+  // Production semantics (scene3d.ts): uW/uH are the render-target pixel
+  // dimensions, so waves, displacement and the 3–5 px blur are constant
+  // in screen px at any window size — exactly like the reference at its
+  // canvas size. At rt_scale 1 this is the 480×272 baseline.
+  float sy = uH - gl_FragCoord.y;             // px from top edge
+  if (sy < uWaterY) {                        // above the waterline: photo
+    gl_FragColor = backAt(vec2(gl_FragCoord.x / uW, sy / uH));
+    return;
+  }
+  float y = sy - uWaterY;
+  float wh = uH - uWaterY;
+  float d = y / wh;                          // 0 at waterline, 1 at bottom
+  vec2 p = vec2(gl_FragCoord.x, y);
+  float e = 1.0;
+  vec2 grad = vec2(
+    waveAt(p + vec2(e, 0.0), d) - waveAt(p - vec2(e, 0.0), d),
+    waveAt(p + vec2(0.0, e), d) - waveAt(p - vec2(0.0, e), d)
+  ) / (2.0 * e);
+  float slope = mix(uAmpNear, uAmpFar, d);   // px of image offset per unit slope
+
+  float srcY = clamp(uWaterY - (y * uCompress + grad.y * slope * 0.6), 1.0, uWaterY - 1.0);
+  float srcX = clamp(gl_FragCoord.x + grad.x * slope, 0.0, uW);
+  vec2 base = vec2(srcX / uW, srcY / uH);
+
+  float blx = mix(uBlurNear, uBlurFar, d) / uW;
+  float bly = mix(uBlurNear, uBlurFar, d) / uH;
+  vec3 c = backAt(base).rgb * 0.4;
+  c += backAt(base + vec2(blx, 0.0)).rgb * 0.15;
+  c += backAt(base - vec2(blx, 0.0)).rgb * 0.15;
+  c += backAt(base + vec2(0.0, bly)).rgb * 0.15;
+  c += backAt(base - vec2(0.0, bly)).rgb * 0.15;
+
+  vec2 q = vec2((gl_FragCoord.x + grad.x * slope) / uW, 1.0 - (sy + grad.y * slope * 0.6) / uH);
+  vec4 cd = cardAt(q) * 0.4;
+  cd += cardAt(q + vec2(blx, 0.0)) * 0.15;
+  cd += cardAt(q - vec2(blx, 0.0)) * 0.15;
+  cd += cardAt(q + vec2(0.0, bly)) * 0.15;
+  cd += cardAt(q - vec2(0.0, bly)) * 0.15;
+  c = cd.rgb + (1.0 - cd.a) * c; // premultiplied source (GPU-accumulated)
+
+  float ns = mix(uNormalNear, uNormalFar, d);
+  vec3 n = normalize(vec3(-grad.x * ns, -grad.y * ns, 1.0));
+  vec3 hv = normalize(normalize(vec3(0.15, -0.5, 0.85)) + vec3(0.0, 0.0, 1.0));
+  float spec = pow(max(dot(n, hv), 0.0), uSpecPow) * uSpecAmp * (1.0 - 0.6 * d);
+  c *= 0.90 + 0.16 * n.z;                    // gentle crest/trough shading
+
+  float alpha = mix(uOpacNear, uOpacFar, d);
+  c += vec3(0.06) * pow(1.0 - d, 2.5);       // faint sheen near the waterline
+  c *= 1.0 - 0.08 * d * d;                   // barely deepen toward the bottom
+  c += vec3(spec);
+  gl_FragColor = vec4(c * alpha, alpha);     // premultiplied
+}
+"#;
+
+pub const WATER_MSL_XFADE: &str = r#"#include <metal_stdlib>
+using namespace metal;
+
+struct Uniforms {
+  float4x4 Projection;                    // @0   (macroquad packing order)
+  float4x4 Model;                         // @64
+  float4 _Time;                           // @128
+  float uW, uH, uWaterY, uT;              // @144
+  float uAmpNear, uAmpFar, uCompress, uFreqGrow;               // @160
+  float uOpacNear, uOpacFar, uNormalNear, uNormalFar;          // @176
+  float uSpecPow, uSpecAmp, uBlurNear, uBlurFar;               // @192
+  float4 uWaves[6];                       // @208 (16-byte aligned)
+  float uMix;                             // @304 (trailing scalar: macroquad
+                                          //  packs tightly, so the aligned
+                                          //  float4 array must stay ahead)
+};
+
+struct Vertex {
+  float3 position [[attribute(0)]];
+  float2 texcoord [[attribute(1)]];
+};
+
+struct RasterizerData {
+  float4 position [[position]];
+};
+
+vertex RasterizerData vertexShader(Vertex v [[stage_in]], constant Uniforms& u [[buffer(0)]]) {
+  RasterizerData out;
+  out.position = u.Projection * u.Model * float4(v.position, 1.0);
+  return out;
+}
+
+float waveH(float2 p, constant Uniforms& u) {
+  float s = 0.0;
+  for (int i = 0; i < 6; i++) {
+    float4 w = u.uWaves[i];
+    s += w.w * sin(dot(w.xy, p) - w.z * u.uT);
+  }
+  return s;
+}
+
+float2 wcoord(float2 p, float d, constant Uniforms& u) {
+  return float2(p.x * (1.0 + 0.5 * d), p.y * (1.0 + u.uFreqGrow * d));
+}
+
+float waveAt(float2 p, float d, constant Uniforms& u) {
+  return waveH(wcoord(p, d, u), u);
+}
+
+fragment float4 fragmentShader(
+    RasterizerData in [[stage_in]],
+    constant Uniforms& u [[buffer(0)]],
+    texture2d<float> Texture [[texture(0)]],
+    texture2d<float> uCards [[texture(2)]],
+    texture2d<float> uBackB [[texture(3)]],
+    sampler texSmplr [[sampler(0)]],
+    sampler cardsSmplr [[sampler(2)]],
+    sampler backBSmplr [[sampler(3)]])
+{
+  // Metal's fragment position is top-origin: sy is px from the top edge
+  // (GLSL equivalent: uH - gl_FragCoord.y). uW/uH are the render-target
+  // pixel dimensions (production scene3d.ts semantics).
+  float x = in.position.x;
+  float sy = in.position.y;
+  // Backdrop sample mixed A→B (MEMORY_PERF_PLAN item 2): uMix = 0
+  // reproduces the verbatim port exactly (mix(a, b, 0) == a). The mix
+  // stays f32 (web-shell parity: ui/scene.ts globalAlpha crossfade)
+  // and quantizes once at the render-target write.
+  auto backAt = [&](float2 uv) {
+    return mix(Texture.sample(texSmplr, uv), uBackB.sample(backBSmplr, uv), u.uMix);
+  };
+  if (sy < u.uWaterY) {                      // above the waterline: photo
+    return backAt(float2(x / u.uW, sy / u.uH));
+  }
+  float y = sy - u.uWaterY;
+  float wh = u.uH - u.uWaterY;
+  float d = y / wh;
+  float2 p = float2(x, y);
+  float e = 1.0;
+  float2 grad = float2(
+    waveAt(p + float2(e, 0.0), d, u) - waveAt(p - float2(e, 0.0), d, u),
+    waveAt(p + float2(0.0, e), d, u) - waveAt(p - float2(0.0, e), d, u)
+  ) / (2.0 * e);
+  float slope = mix(u.uAmpNear, u.uAmpFar, d);
+
+  float srcY = clamp(u.uWaterY - (y * u.uCompress + grad.y * slope * 0.6), 1.0, u.uWaterY - 1.0);
+  float srcX = clamp(x + grad.x * slope, 0.0, u.uW);
+  float2 base = float2(srcX / u.uW, srcY / u.uH);
+
+  float blx = mix(u.uBlurNear, u.uBlurFar, d) / u.uW;
+  float bly = mix(u.uBlurNear, u.uBlurFar, d) / u.uH;
+  float3 c = backAt(base).rgb * 0.4;
+  c += backAt(base + float2(blx, 0.0)).rgb * 0.15;
+  c += backAt(base - float2(blx, 0.0)).rgb * 0.15;
+  c += backAt(base + float2(0.0, bly)).rgb * 0.15;
+  c += backAt(base - float2(0.0, bly)).rgb * 0.15;
+
+  auto cardAt = [&](float2 uv) {
+    return uCards.sample(cardsSmplr, uv);
+  };
+  float2 q = float2((x + grad.x * slope) / u.uW, 1.0 - (sy + grad.y * slope * 0.6) / u.uH);
+  float4 cd = cardAt(q) * 0.4;
+  cd += cardAt(q + float2(blx, 0.0)) * 0.15;
+  cd += cardAt(q - float2(blx, 0.0)) * 0.15;
+  cd += cardAt(q + float2(0.0, bly)) * 0.15;
+  cd += cardAt(q - float2(0.0, bly)) * 0.15;
+  c = cd.rgb + (1.0 - cd.a) * c; // premultiplied source (GPU-accumulated)
+
+  float ns = mix(u.uNormalNear, u.uNormalFar, d);
+  float3 n = normalize(float3(-grad.x * ns, -grad.y * ns, 1.0));
+  float3 hv = normalize(normalize(float3(0.15, -0.5, 0.85)) + float3(0.0, 0.0, 1.0));
+  float spec = pow(max(dot(n, hv), 0.0), u.uSpecPow) * u.uSpecAmp * (1.0 - 0.6 * d);
+  c *= 0.90 + 0.16 * n.z;
+
+  float alpha = mix(u.uOpacNear, u.uOpacFar, d);
+  c += float3(0.06) * pow(1.0 - d, 2.5);
+  c *= 1.0 - 0.08 * d * d;
+  c += float3(spec);
+  return float4(c * alpha, alpha);           // premultiplied
+}
+"#;
+
+pub fn water_uniforms_xfade() -> Vec<UniformDesc> {
+    let mut u = water_uniforms();
+    // Crossfade mix (item 2). LAST on purpose: macroquad packs uniforms
+    // tightly (no alignment padding — see `make_pipeline`), so the
+    // 16-byte-aligned float4 wave array must stay ahead of this trailing
+    // scalar (MSL @208 / @304).
+    u.push(UniformDesc::new("uMix", UniformType::Float1));
+    u
+}
+
+pub fn water_images_xfade() -> Vec<String> {
+    vec!["uCards".to_string(), "uBackB".to_string()]
+}
+
+pub fn load_water_material_xfade() -> Material {
+    macroquad::material::load_material(
+        source(WATER_VERT_GLSL, WATER_FRAG_GLSL_XFADE, WATER_MSL_XFADE),
+        MaterialParams {
+            uniforms: water_uniforms_xfade(),
+            textures: water_images_xfade(),
+            pipeline_params: PipelineParams {
+                // Reference premultiplied composite: gl.ONE, gl.ONE_MINUS_SRC_ALPHA.
+                color_blend: Some(macroquad::miniquad::BlendState::new(
+                    macroquad::miniquad::Equation::Add,
+                    BlendFactor::One,
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                ..Default::default()
+            },
+        },
+    )
+    .expect("water crossfade material: shader must compile")
+}
+
+// ---------------------------------------------------------------------------
 // Card material (cards, shadows, reflection clones)
 // ---------------------------------------------------------------------------
 
@@ -1233,57 +1517,64 @@ mod tests {
     /// struct, however, defines the byte layout (miniquad's Metal backend
     /// ignores ShaderMeta for uniforms), so its field order must equal
     /// macroquad's packing order: fixed Projection/Model/_Time prefix,
-    /// then the customs in `MaterialParams` order.
+    /// then the customs in `MaterialParams` order. Both water variants
+    /// (baseline + item-2 crossfade) must satisfy the contract.
     #[test]
     fn water_uniform_contracts_match_across_languages() {
-        let glsl = parse_glsl_uniforms(WATER_FRAG_GLSL);
-        let descs = water_uniforms();
-        assert_eq!(glsl.len(), descs.len(), "uniform count mismatch");
-        // GLSL ↔ MaterialParams: same set of names, types, array counts.
-        let ty_of = |ty: &str| match ty {
-            "float" => "Float1",
-            "vec4" => "Float4",
-            "mat4" => "Mat4",
-            other => panic!("unhandled glsl type {other}"),
-        };
-        let mut glsl_set: Vec<(String, &'static str, usize)> = glsl
-            .iter()
-            .map(|(n, t, c)| (n.clone(), ty_of(t), *c))
-            .collect();
-        let mut desc_set: Vec<(String, String, usize)> = descs
-            .iter()
-            .map(|d| {
-                (
-                    d.name.clone(),
-                    format!("{:?}", d.uniform_type),
-                    d.array_count,
-                )
-            })
-            .collect();
-        glsl_set.sort();
-        desc_set.sort();
-        assert_eq!(
-            glsl_set
-                .iter()
-                .map(|(n, t, c)| (n.clone(), t.to_string(), *c))
-                .collect::<Vec<_>>(),
-            desc_set
-        );
-        // MSL struct: macroquad's fixed prefix, then the customs in
-        // MaterialParams order (byte layout is struct order).
-        let msl = parse_msl_uniforms(WATER_MSL);
-        let prefix = [
-            ("Projection", "float4x4"),
-            ("Model", "float4x4"),
-            ("_Time", "float4"),
+        let variants = [
+            ("baseline", WATER_FRAG_GLSL, WATER_MSL, water_uniforms()),
+            ("xfade", WATER_FRAG_GLSL_XFADE, WATER_MSL_XFADE, water_uniforms_xfade()),
         ];
-        for (i, (name, ty)) in prefix.iter().enumerate() {
-            assert_eq!(msl[i].0, *name, "MSL prefix order");
-            assert_eq!(msl[i].1, *ty, "MSL prefix type");
-        }
-        for (i, d) in descs.iter().enumerate() {
-            assert_eq!(msl[3 + i].0, d.name, "MSL custom order");
-            assert_eq!(msl[3 + i].2, d.array_count, "MSL array count {}", d.name);
+        for (label, frag_src, msl_src, descs) in variants {
+            let glsl = parse_glsl_uniforms(frag_src);
+            assert_eq!(glsl.len(), descs.len(), "{label}: uniform count mismatch");
+            // GLSL ↔ MaterialParams: same set of names, types, array counts.
+            let ty_of = |ty: &str| match ty {
+                "float" => "Float1",
+                "vec4" => "Float4",
+                "mat4" => "Mat4",
+                other => panic!("unhandled glsl type {other}"),
+            };
+            let mut glsl_set: Vec<(String, &'static str, usize)> = glsl
+                .iter()
+                .map(|(n, t, c)| (n.clone(), ty_of(t), *c))
+                .collect();
+            let mut desc_set: Vec<(String, String, usize)> = descs
+                .iter()
+                .map(|d| {
+                    (
+                        d.name.clone(),
+                        format!("{:?}", d.uniform_type),
+                        d.array_count,
+                    )
+                })
+                .collect();
+            glsl_set.sort();
+            desc_set.sort();
+            assert_eq!(
+                glsl_set
+                    .iter()
+                    .map(|(n, t, c)| (n.clone(), t.to_string(), *c))
+                    .collect::<Vec<_>>(),
+                desc_set,
+                "{label}: GLSL ↔ MaterialParams mismatch"
+            );
+            // MSL struct: macroquad's fixed prefix, then the customs in
+            // MaterialParams order (byte layout is struct order).
+            let msl = parse_msl_uniforms(msl_src);
+            let prefix = [
+                ("Projection", "float4x4"),
+                ("Model", "float4x4"),
+                ("_Time", "float4"),
+            ];
+            for (i, (name, ty)) in prefix.iter().enumerate() {
+                assert_eq!(msl[i].0, *name, "{label}: MSL prefix order");
+                assert_eq!(msl[i].1, *ty, "{label}: MSL prefix type");
+            }
+            for (i, d) in descs.iter().enumerate() {
+                assert_eq!(msl[3 + i].0, d.name, "{label}: MSL custom order");
+                assert_eq!(msl[3 + i].2, d.array_count, "{label}: MSL array count {}", d.name);
+            }
         }
     }
 

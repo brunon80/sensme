@@ -20,7 +20,9 @@
 //!    macroquad does not clear render targets), draw mirrored+squashed card
 //!    clones far-first into it (same camera, painter's order, no depth).
 //! 2. Water pass: one fullscreen quad with the ported water material,
-//!    sampling the backdrop (`Texture`) and the reflection layer (`uCards`).
+//!    sampling the backdrop (`Texture`, crossfade-mixed with the
+//!    `uBackB` target by `uMix` — item 2) and the reflection layer
+//!    (`uCards`).
 //! 3. Card pass: per card, shadow plane then card plane, far-first, with
 //!    the grid-open dim applied to the elements (never to the water layer).
 //! 4. Scrim pass (grid open): fullscreen dark layer, `carousel.scrim`.
@@ -46,6 +48,11 @@ pub struct Renderer {
     /// Visible backdrop texture (GPU slot A, sampled as `Texture` by the
     /// water shader).
     pub backdrop: Texture2D,
+    /// Crossfade-target texture (GPU slot B, sampled as `uBackB` by the
+    /// water shader and mixed A→B by `fade_mix` — MEMORY_PERF_PLAN item
+    /// 2: no CPU blend, no per-frame upload). Outside fades it mirrors
+    /// `backdrop` (uMix = 0 ⇒ the mix is exactly slot A).
+    backdrop_b: Texture2D,
     /// On-demand backdrop bake cache: at most the visible crop plus the
     /// active crossfade target (was: all 16 backdrops as CPU RGBA —
     /// 133.7 MB resident at fullscreen bucket 4; MEMORY_PERF_PLAN item 2,
@@ -53,6 +60,9 @@ pub struct Renderer {
     /// (1× at the default window; re-baked on window resize so the
     /// water/backdrop layer stays sharp on supersampled scene RTs).
     bake_cache: BakeCache,
+    /// Crossfade mix the water shader samples (0 = no fade; set by
+    /// `set_backdrop_mix`, cleared when the fade completes).
+    fade_mix: f32,
     /// Per-track album-art textures (track id → decoded cover), filled on
     /// first draw from the on-demand artwork map (`AppCore::artwork`);
     /// tracks whose art has not arrived / does not exist draw the
@@ -72,6 +82,13 @@ pub struct Renderer {
     /// Tile photos, cover-cropped to the card aspect (2× for AA).
     tile_tex: std::collections::HashMap<Entry, Texture2D>,
     pub water_mat: Material,
+    /// Crossfade water material (MEMORY_PERF_PLAN item 2): identical
+    /// program plus the `uBackB` sampler + `uMix`. Used only while a
+    /// fade runs — non-fade frames draw with the untouched baseline
+    /// `water_mat` (the crossfade program's extra sampler/mix shifts
+    /// llvmpipe codegen by ±1 LSB even at uMix = 0; see the shaders.rs
+    /// section doc for the measured isolation).
+    pub water_mat_xfade: Material,
     pub card_mat: Material,
     pub clear_mat: Material,
     pub tile_mat: Material,
@@ -253,6 +270,8 @@ impl Renderer {
         // texture and kept in the cache's visible slot.
         let day_rgba = bake_backdrop_rgba(&backdrop_img, CANVAS_W as u32, CANVAS_H as u32);
         let backdrop = Texture2D::from_rgba8(CANVAS_W as u16, CANVAS_H as u16, &day_rgba);
+        // No fade at startup: slot B mirrors slot A (uMix = 0).
+        let backdrop_b = backdrop.clone();
         // Channel tile photos (scene.ts PHOTO_MAP names under assets/bg/).
         // Baked at startup: shot/bench mode opens on the channel grid
         // (App::new(false) → Screen::Channels), so the tiles are needed
@@ -289,7 +308,9 @@ impl Renderer {
             .expect("assets/fonts/SourceSans3-Regular.ttf must exist");
         Self {
             backdrop,
+            backdrop_b,
             bake_cache,
+            fade_mix: 0.0,
             cover_cache: std::collections::HashMap::new(),
             cover_lru: LruOrder::new(COVER_CACHE_MAX),
             placeholder_cache: std::collections::HashMap::new(),
@@ -297,6 +318,7 @@ impl Renderer {
             shadow,
             tile_tex,
             water_mat: shaders::load_water_material(),
+            water_mat_xfade: shaders::load_water_material_xfade(),
             card_mat: shaders::load_card_material(),
             clear_mat: shaders::load_clear_material(),
             tile_mat: shaders::load_tile_material(),
@@ -409,12 +431,16 @@ impl Renderer {
         let (bw, bh) = self.bake_dims();
         self.backdrop = Texture2D::from_rgba8(bw as u16, bh as u16, &crop.rgba);
         self.bake_cache.set_visible(crop);
-        // Re-bake the crossfade target too when a fade is live; the
-        // in-flight blend re-uploads it on the next frame (same as the
-        // visible crop). With no fade the cache holds exactly one crop.
+        // Re-bake the crossfade target too when a fade is live (its GPU
+        // slot must follow the new resolution — the GPU path never
+        // re-uploads per frame). With no fade, slot B mirrors slot A
+        // (uMix = 0 ⇒ the shader's mix is exactly A).
         if let Some(te) = self.bake_cache.target_entry() {
             let crop = self.bake_crop(te);
+            self.backdrop_b = Texture2D::from_rgba8(bw as u16, bh as u16, &crop.rgba);
             self.bake_cache.set_target(crop);
+        } else {
+            self.backdrop_b = self.backdrop.clone();
         }
     }
 
@@ -428,48 +454,75 @@ impl Renderer {
         let crop = self.bake_crop(entry);
         let (bw, bh) = self.bake_dims();
         self.backdrop = Texture2D::from_rgba8(bw as u16, bh as u16, &crop.rgba);
+        // No crossfade: slot B mirrors the new visible texture.
+        self.backdrop_b = self.backdrop.clone();
         self.bake_cache.set_visible(crop);
     }
 
     /// Crossfade the backdrop photo to `entry`'s at mix `p` (0 = current,
-    /// 1 = target): the same CPU blend the reference does in
-    /// `scene.ts crossfade` (the water shader stays untouched). Both
-    /// crops are baked on demand into the ≤2-entry cache — the visible
-    /// entry and the fade target; at `p >= 1` the target is promoted and
-    /// the outgoing entry evicted.
+    /// 1 = target). GPU mix (MEMORY_PERF_PLAN item 2, root cause R4):
+    /// both crops live as textures — A = `backdrop` (the draw texture),
+    /// B = `backdrop_b` (the `uBackB` sampler) — and the water shader
+    /// blends them by `uMix = p`. No per-frame CPU blend, no per-frame
+    /// upload (the old path allocated a fresh full-size buffer every
+    /// frame: ~2.5 GB churn per channel switch at fullscreen bucket 4).
+    /// Both crops are baked on demand into the ≤2-entry cache — the
+    /// visible entry and the fade target; at `p >= 1` the target is
+    /// promoted (texture handle clone, no re-upload) and the outgoing
+    /// entry evicted. Rounding note: the old CPU blend quantized the mix
+    /// to u8 per pixel before the water shader sampled it; the GPU mix
+    /// blends the two u8 textures in f32 and quantizes once at the
+    /// render-target write — see the `xfade25/50/75` shot gate for the
+    /// measured difference (±1 LSB on boundary pixels at most).
     pub fn set_backdrop_mix(&mut self, from: Entry, to: Entry, p: f32) {
         if p <= 0.0 {
             return;
         }
+        let (bw, bh) = self.bake_dims();
         // Reconcile the visible slot: the fade's `from` must be the
         // visible backdrop. Normally it already is; a new fade started
         // before the previous one completed promotes the live target
-        // (no re-bake), anything else bakes fresh.
+        // (no re-bake, no re-upload), anything else bakes fresh.
         if self.bake_cache.visible_key() != Some(from.bg_key()) {
             if self.bake_cache.target_entry() == Some(from) {
                 self.bake_cache.promote_target();
+                self.backdrop = self.backdrop_b.clone();
             } else {
                 let crop = self.bake_crop(from);
-                let (bw, bh) = self.bake_dims();
                 self.backdrop = Texture2D::from_rgba8(bw as u16, bh as u16, &crop.rgba);
                 self.bake_cache.set_visible(crop);
             }
             self.cur_entry = from;
         }
+        // Bake the fade target on the first frame that needs it (the
+        // cache evicts the outgoing entry at completion — ≤2 live).
         if self.bake_cache.target_key() != Some(to.bg_key()) {
             let crop = self.bake_crop(to);
+            self.backdrop_b = Texture2D::from_rgba8(bw as u16, bh as u16, &crop.rgba);
             self.bake_cache.set_target(crop);
         }
+        self.fade_mix = p;
         if p >= 1.0 {
-            self.cur_entry = to;
+            // Fade complete: promote B to the visible slot (handle
+            // clone — no re-upload), evict A, mirror B again.
             self.bake_cache.promote_target();
+            self.backdrop = self.backdrop_b.clone();
+            self.backdrop_b = self.backdrop.clone();
+            self.fade_mix = 0.0;
+            self.cur_entry = to;
         }
-        let merged = match (self.bake_cache.get(from), self.bake_cache.get(to)) {
-            (Some(a), Some(b)) => blend_rgba(a, b, p),
-            _ => return,
-        };
-        let (bw, bh) = self.bake_dims();
-        self.backdrop = Texture2D::from_rgba8(bw as u16, bh as u16, &merged);
+    }
+
+    /// The water material for this frame (MEMORY_PERF_PLAN item 2): the
+    /// crossfade program while a fade runs, the untouched baseline
+    /// otherwise. Called per use — the borrow must not outlive a
+    /// `&mut self` section.
+    fn water_material(&self) -> &Material {
+        if self.fade_mix > 0.0 {
+            &self.water_mat_xfade
+        } else {
+            &self.water_mat
+        }
     }
 
     /// Start a frame: render the scene into the 480×272 RT.
@@ -505,29 +558,42 @@ impl Renderer {
         // screen at any window size (the reference behaves the same at
         // its canvas size). At rt_scale 1 this is exactly the 480×272
         // baseline.
+        //
+        // Two water materials (item 2): the untouched baseline program
+        // for non-fade frames — byte-identical to the frozen baselines
+        // on every backend — and the crossfade program while a fade
+        // runs (its extra sampler/mix shifts llvmpipe codegen by ±1 LSB
+        // even at uMix = 0; see the shaders.rs section doc). `wm` is
+        // re-derived for the draw below: the borrow must not outlive
+        // this uniform block (the reflection pass takes &mut self).
+        let wm = self.water_material();
         let (pw, ph) = self.rt_px;
-        self.water_mat.set_uniform("uW", pw as f32);
-        self.water_mat.set_uniform("uH", ph as f32);
-        self.water_mat
-            .set_uniform("uWaterY", ph as f32 * WATERLINE_Y);
-        self.water_mat.set_uniform("uT", t);
-        self.water_mat.set_uniform("uAmpNear", water::AMP_NEAR);
-        self.water_mat.set_uniform("uAmpFar", water::AMP_FAR);
-        self.water_mat.set_uniform("uCompress", water::COMPRESS);
-        self.water_mat.set_uniform("uFreqGrow", water::FREQ_GROW);
-        self.water_mat.set_uniform("uOpacNear", water::OPACITY_NEAR);
-        self.water_mat.set_uniform("uOpacFar", water::OPACITY_FAR);
-        self.water_mat
-            .set_uniform("uNormalNear", water::NORMAL_NEAR);
-        self.water_mat.set_uniform("uNormalFar", water::NORMAL_FAR);
-        self.water_mat.set_uniform("uSpecPow", water::SPEC_POW);
-        self.water_mat.set_uniform("uSpecAmp", water::SPEC_AMP);
-        self.water_mat.set_uniform("uBlurNear", water::BLUR_NEAR);
-        self.water_mat.set_uniform("uBlurFar", water::BLUR_FAR);
+        wm.set_uniform("uW", pw as f32);
+        wm.set_uniform("uH", ph as f32);
+        wm.set_uniform("uWaterY", ph as f32 * WATERLINE_Y);
+        wm.set_uniform("uT", t);
+        wm.set_uniform("uAmpNear", water::AMP_NEAR);
+        wm.set_uniform("uAmpFar", water::AMP_FAR);
+        wm.set_uniform("uCompress", water::COMPRESS);
+        wm.set_uniform("uFreqGrow", water::FREQ_GROW);
+        wm.set_uniform("uOpacNear", water::OPACITY_NEAR);
+        wm.set_uniform("uOpacFar", water::OPACITY_FAR);
+        wm.set_uniform("uNormalNear", water::NORMAL_NEAR);
+        wm.set_uniform("uNormalFar", water::NORMAL_FAR);
+        wm.set_uniform("uSpecPow", water::SPEC_POW);
+        wm.set_uniform("uSpecAmp", water::SPEC_AMP);
+        wm.set_uniform("uBlurNear", water::BLUR_NEAR);
+        wm.set_uniform("uBlurFar", water::BLUR_FAR);
         let waves: Vec4Array6 = water::WAVES.map(|w| vec4(w[0], w[1], w[2], w[3]));
-        self.water_mat.set_uniform_array("uWaves", &waves[..]);
-        self.water_mat
-            .set_texture("uCards", self.rt.texture.clone());
+        wm.set_uniform_array("uWaves", &waves[..]);
+        wm.set_texture("uCards", self.rt.texture.clone());
+        // Crossfade material only: slot B + mix factor. `fade_mix > 0`
+        // guarantees `backdrop_b` holds the fade target (baked by
+        // `set_backdrop_mix` on the fade's first frame).
+        if self.fade_mix > 0.0 {
+            wm.set_uniform("uMix", self.fade_mix);
+            wm.set_texture("uBackB", self.backdrop_b.clone());
+        }
 
         // 1. Reflection pass into the reflection RT (never dimmed).
         set_camera(&self.refl_cam);
@@ -542,8 +608,11 @@ impl Renderer {
         }
 
         // 2. Water + backdrop fullscreen quad into the scene RT.
+        //    Re-derive the material: uniforms above and this draw must
+        //    use the SAME material (item 2 — a mismatched pair runs the
+        //    wrong program with zeroed uniforms).
         set_camera(&self.ndc_cam);
-        gl_use_material(&self.water_mat);
+        gl_use_material(self.water_material());
         draw_mesh(&fullscreen_quad(Some(&self.backdrop)));
 
         // 3. Card pass: shadow then card, far-first (painter's order),
@@ -2665,6 +2734,9 @@ impl BakeCache {
     }
 
     /// RGBA bytes for `entry`'s crop, from either slot (visible first).
+    /// Test-only: the crop bytes exist for the GPU upload (the resize
+    /// re-bake re-bakes from source, never reading the old bytes back).
+    #[cfg(test)]
     fn get(&self, entry: Entry) -> Option<&Vec<u8>> {
         let key = entry.bg_key();
         self.visible
@@ -2825,18 +2897,6 @@ fn bake_tile(img: &Image, bucket: u32) -> Texture2D {
         }
     }
     Texture2D::from_rgba8(w as u16, h as u16, &out)
-}
-
-/// CPU crossfade of two baked backdrop crops (scene.ts `crossfade`).
-fn blend_rgba(a: &[u8], b: &[u8], p: f32) -> Vec<u8> {
-    if a.len() != b.len() {
-        return b.to_vec();
-    }
-    let mut out = vec![0u8; a.len()];
-    for i in 0..a.len() {
-        out[i] = (a[i] as f32 * (1.0 - p) + b[i] as f32 * p).round() as u8;
-    }
-    out
 }
 
 fn bilinear(img: &Image, u: f32, v: f32) -> [u8; 4] {
@@ -3570,5 +3630,44 @@ mod tests {
             map.len()
         );
         assert_eq!(n, map.len(), "every entry must measure exactly once");
+    }
+
+    /// On-demand bake (item 2): `bake_crop_sync` produces a full-size
+    /// crop whose above-waterline region is photo content (not the
+    /// waterline fill color) and whose below-waterline region is the
+    /// fill — guards the sync decode path the shot states don't cover
+    /// at bucket 1 for every entry.
+    #[test]
+    fn bake_crop_sync_produces_photo_plus_fill_regions() {
+        const W: usize = 480;
+        const H: usize = 272;
+        const WATER_Y: usize = 150; // round(272 · 0.55)
+        const FILL: [u8; 3] = [16, 19, 28];
+        for entry in ALL_ENTRIES {
+            let crop = bake_crop_sync(entry, 1);
+            assert_eq!(crop.rgba.len(), W * H * 4, "{entry:?}: crop size");
+            // Photo region: at least one pixel differs from the fill
+            // (every channel photo has non-fill content above the
+            // waterline).
+            let mut non_fill = 0usize;
+            for y in 0..WATER_Y {
+                for x in 0..W {
+                    let o = (y * W + x) * 4;
+                    if crop.rgba[o..o + 3] != FILL {
+                        non_fill += 1;
+                    }
+                }
+            }
+            assert!(
+                non_fill > W * WATER_Y / 2,
+                "{entry:?}: photo region looks degenerate ({non_fill} non-fill px)"
+            );
+            // Fill region: exactly the base fill color.
+            for y in WATER_Y..H {
+                let o = (y * W + 7) * 4;
+                assert_eq!(crop.rgba[o..o + 3], FILL, "{entry:?}: fill region");
+                assert_eq!(crop.rgba[o + 3], 255, "{entry:?}: fill alpha");
+            }
+        }
     }
 }

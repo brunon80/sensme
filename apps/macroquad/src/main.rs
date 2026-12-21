@@ -24,6 +24,7 @@
 //! np states: idle | nav25 | nav50 | nav100 | pending | final
 //! channel states: ch_idle | ch_nav25 | ch_nav50 | ch_nav100 | ch_row |
 //!   ch_enter | ch_exit | ch_press | ch_hover
+//! crossfade gate: xfade25 | xfade50 | xfade75 (pinned mid-fade frames)
 //! Water time is pinned (`SHOT_WATER_T`) so shots are reproducible.
 //! `--size WxH` captures the full window including letterbox bars.
 
@@ -1841,6 +1842,27 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
             app.ch.back(1_000.0);
             1_120.0
         }
+        "xfade25" | "xfade50" | "xfade75" => {
+            // Mid-crossfade fidelity gate (MEMORY_PERF_PLAN item 2):
+            // land on Morning without a fade, then pin the 320 ms
+            // channel-switch blend at p = 0.25/0.5/0.75 — `t0` places
+            // the fade so `update_backdrop` computes that exact p at
+            // sim_t = 320. The GPU backdrop mix must reproduce the
+            // original CPU blend (scene.ts `crossfade`) within ±1 LSB.
+            app.screen = Screen::NowPlaying;
+            renderer.set_backdrop_entry(Entry::Morning).await;
+            let p = match state.as_str() {
+                "xfade25" => 0.25,
+                "xfade50" => 0.5,
+                _ => 0.75,
+            };
+            app.fade = Some(BackdropFade {
+                from: Entry::Morning,
+                to: Entry::Evening,
+                t0: motion::CHANNEL_SWITCH_MS * (1.0 - p as f64),
+            });
+            320.0
+        }
         "ch_press" => {
             app.pressed_chip = Some(1);
             0.0
@@ -2009,6 +2031,7 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
             eprintln!(
                 "unknown shot state `{other}` (idle|nav25|nav50|nav100|pending|final| \
                  ch_idle|ch_nav25|ch_nav50|ch_nav100|ch_row|ch_enter|ch_exit|ch_press|ch_hover| \
+                 xfade25|xfade50|xfade75| \
                  ch_menu|ch_menu_view|ch_menu_help|ch_menu_about|np_menu| \
                  np_full|np_collapsed|np_pause|np_fav|np_enter|np_track2|np_dim| \
                  np_marquee|np_marquee_end|boot|empty|update_card|update_status)"
