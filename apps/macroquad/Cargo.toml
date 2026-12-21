@@ -1,0 +1,80 @@
+[package]
+name = "sensme-poc"
+version = "0.1.0"
+edition = "2021"
+description = "Macroquad shell: native recreation of the PSP channel-discovery experience over the directly-linked Moodwave engine"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Workspace member (integrated from the standalone Macroquad PoC). The engine
+# crates are the production ones at `crates/` — this shell consumes them
+# through the `appcore` integration layer only (one core, many shells;
+# AGENTS.md §2), never rusqlite or DSP directly. The frozen PSP engine
+# (`crates/sensme-orig`) stays byte-pinned and workspace-excluded exactly as
+# in the production workspace; its integrity gate runs explicitly:
+#   cargo test --manifest-path crates/sensme-orig/Cargo.toml
+# Provenance + phase reports: docs/ (PHASE1–PHASE9) and README.md.
+
+# Deliberately integrated local audio playback (the engine has no playback
+# subsystem). Reuses symphonia for decode; cpal (via rodio) provides the
+# platform output stream.
+#
+# Default ON. On Linux it needs the system ALSA headers (`libasound2-dev`,
+# same class of system requirement as the C toolchain in AGENTS.md §8); on
+# Windows it uses WASAPI with no system dependency. Build with
+# `--no-default-features` on hosts without ALSA dev files: playback then
+# reports an honest "built without audio support" error, never a fake success.
+[features]
+default = ["playback"]
+playback = ["dep:rodio"]
+
+[dependencies]
+macroquad = "0.4.16"
+
+moodwave-audio.workspace = true
+moodwave-core.workspace = true
+moodwave-psp-orig.workspace = true
+
+# Settings + favourites persistence (app-level JSON, not the engine DB).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+rodio = { version = "0.20", optional = true }
+
+# Native OS folder picker — the desktop equivalent of the web shell's
+# `showDirectoryPicker` import action (apps/web/src/engine/importer.ts).
+# Pure-Rust front-end over the platform dialog (Windows IFileDialog, macOS
+# NSOpenPanel, Linux XDG portal with a zenity fallback); no C dependency.
+# The dialog runs on a spawned thread, so the render loop never waits on it.
+# Linux runtime requirement: an XDG portal backend or `zenity` installed —
+# the same class of system requirement as the ALSA headers for `playback`
+# above. When no backend exists the picker reports an honest "no selection"
+# instead of faking one.
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+
+# Drives rfd's async dialog on the picker thread: on Linux rfd's portal
+# backend is built on zbus's tokio executor (ashpd's default), so the dialog
+# future needs a tokio reactor even when it fails over to zenity (rfd's sync
+# API panics outside a runtime — verified on a portal-less WSLg host). Only
+# the picker thread uses it; the features are the minimal set the runtime
+# builder needs (rt + io/time drivers).
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+
+# Channel tile/backdrop photos are JPEG (production
+# `apps/web/public/bg/*.jpg`); macroquad's own `image` dependency is
+# built with only png/tga features, so JPEG decoding needs the direct
+# dependency (justification: required to load the channel-screen photos
+# staged under assets/bg/; pure-Rust, already in the tree via macroquad —
+# same version 0.24, only the `jpeg` feature is added).
+# The `png` feature is added with the embedded-album-art support: tag art
+# is commonly PNG (ID3 APIC / FLAC picture), and the now-playing cards
+# decode those bytes at draw time.
+image = { version = "0.24", default-features = false, features = ["jpeg", "png"] }
+
+# Validation-only (glinfo mode): dlopen/dlsym to read the live GL context's
+# driver strings. Already in the dependency tree via miniquad — same
+# version, no new crate introduced. Unix-only: the Windows glinfo path
+# uses kernel32 entry points declared in `src/glinfo.rs` (std links
+# kernel32), so libc is not needed there (Phase 5).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["crates/*", "apps/macroquad"]
 # Vendored-code lint policy (Phase 17A, C-1): the frozen PSP engine is
 # byte-for-byte pinned to the Phase 14 release (see crates/sensme-orig/VENDORED.md
 # and tests/integrity.rs). It must never be reformatted or lint-edited, so it is

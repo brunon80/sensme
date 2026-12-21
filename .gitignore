@@ -44,3 +44,8 @@ fixtures/formats/*[0-9]*.mp3
 # Baseline screenshot artifacts (regenerable: node baseline/capture.mjs +
 # the probe-*.mjs scripts; reports + JSON/geometry data ARE committed)
 baseline/**/*.png
+
+# Macroquad shell artifacts (regenerable: tools/ref_capture.mjs + the
+# binary's --shot mode; the geometry gates re-capture on demand)
+apps/macroquad/shots/
+apps/macroquad/snapshot.json

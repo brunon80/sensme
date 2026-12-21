@@ -1,0 +1,521 @@
+//! Background engine worker (Phase 9 §11).
+//!
+//! One OS thread owns the single `moodwave_core::Library` connection (rusqlite's
+//! `Connection` is `Send` but not `Sync`, so it stays thread-confined). The UI
+//! sends typed commands and drains typed events; long-running scan/decode/
+//! analyze never touches the render loop. Analysis uses the bounded-memory
+//! `load_pcm_streaming` path (AGENTS.md §11) and the frozen PSP classifier via
+//! `moodwave_psp_orig` — no second engine, no fabricated results.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use moodwave_audio::load_pcm_streaming;
+use moodwave_core::models::{ChannelScores, FeatureVector, ToneAxes, Track};
+use moodwave_core::scan::scan_directory;
+use moodwave_core::Library;
+use moodwave_psp_orig::{analyze_pcm, channel_scores, PSP_ENGINE_VERSION};
+
+use super::model::{
+    ClassifiedTrack, EngineCommand, EngineEvent, EngineStatus, LibrarySnapshot, N_CHANNELS,
+};
+
+/// Spawn the worker. Returns the join handle; the caller owns the command
+/// sender and event receiver.
+pub fn spawn(
+    db_path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<EngineCommand>,
+    tx: Sender<EngineEvent>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("moodwave-engine".into())
+        .spawn(move || worker(db_path, cancel, rx, tx))
+        .expect("spawn engine worker")
+}
+
+fn worker(
+    db_path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<EngineCommand>,
+    tx: Sender<EngineEvent>,
+) {
+    if let Some(parent) = db_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut lib = match Library::open(&db_path) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = tx.send(EngineEvent::Error(format!("open library: {e}")));
+            return;
+        }
+    };
+    // Always publish the current on-disk state first, so a restart with an
+    // already-analyzed library shows real data before any new scan.
+    publish_snapshot(&lib, &tx);
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            EngineCommand::ScanAndAnalyze { music_dir } => {
+                scan_and_analyze(&mut lib, &music_dir, &cancel, &tx);
+            }
+            EngineCommand::Rebuild { music_dir } => {
+                if let Err(e) = lib.clear_all() {
+                    let _ = tx.send(EngineEvent::Error(format!("clear: {e}")));
+                    continue;
+                }
+                scan_and_analyze(&mut lib, &music_dir, &cancel, &tx);
+            }
+            EngineCommand::DeleteAll => {
+                if let Err(e) = lib.clear_all() {
+                    let _ = tx.send(EngineEvent::Error(format!("delete all: {e}")));
+                }
+                // Snapshot before Ready — same ordering rule as the scan
+                // path (a frame must never see "done" against a stale
+                // snapshot).
+                publish_snapshot(&lib, &tx);
+                let _ = tx.send(EngineEvent::Status(EngineStatus::Ready));
+            }
+            EngineCommand::RemoveTrack { id } => {
+                // Eviction of a missing file: delete the track rows (the
+                // schema cascades analysis + classification) and republish,
+                // so the UI's queue refresh sees the track gone. An id that
+                // is already gone (double eviction / stale reference) is a
+                // no-op, not an error.
+                match lib.delete_track(moodwave_core::models::TrackId(id)) {
+                    Ok(true) => publish_snapshot(&lib, &tx),
+                    Ok(false) => {}
+                    Err(e) => {
+                        let _ = tx.send(EngineEvent::Error(format!("remove track {id}: {e}")));
+                    }
+                }
+            }
+            EngineCommand::Shutdown => break,
+        }
+    }
+}
+
+fn scan_and_analyze(
+    lib: &mut Library,
+    music_dir: &str,
+    cancel: &AtomicBool,
+    tx: &Sender<EngineEvent>,
+) {
+    let _ = tx.send(EngineEvent::Status(EngineStatus::Scanning));
+    let stats = match scan_directory(lib, Path::new(music_dir)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = tx.send(EngineEvent::Error(format!("scan {music_dir}: {e}")));
+            let _ = tx.send(EngineEvent::Status(EngineStatus::Ready));
+            publish_snapshot(lib, tx);
+            return;
+        }
+    };
+    // Honest import seam: the scan outcome lands on stderr (run_win.bat
+    // captures it), so an import that found nothing is diagnosable instead
+    // of a silent no-transition.
+    eprintln!(
+        "scan {music_dir}: {} added, {} updated, {} unchanged, {} skipped",
+        stats.added, stats.updated, stats.unchanged, stats.skipped
+    );
+
+    // Pending = tracks without a classification produced by the current engine
+    // version. Re-classification never re-decodes audio that is already current.
+    let tracks = match lib.all_tracks() {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = tx.send(EngineEvent::Error(format!("list tracks: {e}")));
+            return;
+        }
+    };
+    let pending: Vec<Track> = tracks
+        .into_iter()
+        .filter(|t| needs_analysis(lib, t.id.0))
+        .collect();
+    let total = pending.len();
+
+    for (done, track) in pending.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(EngineEvent::Status(EngineStatus::Idle));
+            return;
+        }
+        let current = track.title.clone().unwrap_or_else(|| {
+            track
+                .path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("?")
+                .to_string()
+        });
+        let _ = tx.send(EngineEvent::Status(EngineStatus::Analyzing {
+            done,
+            total,
+            current,
+        }));
+        if let Err(msg) = analyze_one(lib, track) {
+            // Per-track failures are reported, never fatal to the run, and never
+            // silently swallowed (AGENTS.md §3).
+            let _ = tx.send(EngineEvent::Error(format!("{}: {msg}", track.path)));
+        }
+    }
+
+    // Publish the snapshot BEFORE the Ready status: the UI's landing check
+    // runs once, on the update's completion edge, and the two sends can
+    // land in different frame drains — with Ready first, a frame could see
+    // "done" against a stale (pre-scan) snapshot and skip the landing.
+    // Channel order guarantees any frame that sees Ready has already
+    // applied the fresh snapshot.
+    publish_snapshot(lib, tx);
+    let _ = tx.send(EngineEvent::Status(EngineStatus::Ready));
+}
+
+/// True when the track has no stored classification at the current engine
+/// version (so it must be decoded + analyzed + classified).
+fn needs_analysis(lib: &Library, id: u64) -> bool {
+    match lib.classification_for(moodwave_core::models::TrackId(id)) {
+        Ok((_axes, channels)) => channels.weights_version != PSP_ENGINE_VERSION,
+        Err(_) => true,
+    }
+}
+
+/// Decode (bounded memory) → frozen PSP classify → persist analysis +
+/// classification. Mirrors the production FFI/CLI orchestration exactly.
+fn analyze_one(lib: &mut Library, track: &Track) -> Result<(), String> {
+    let bytes = std::fs::read(&track.path).map_err(|e| format!("read: {e}"))?;
+    let streamed = load_pcm_streaming(&track.path, &bytes).map_err(|e| e.to_string())?;
+    let outcome = analyze_pcm(&streamed.pcm).map_err(|e| e.to_string())?;
+
+    // Feature vector (layout v2) — identical field order to `moodwave-ffi`'s
+    // `analyze_and_classify`, so stored analyses are cross-shell compatible.
+    let mut values: Vec<f32> = Vec::with_capacity(28);
+    for p in outcome.pairs {
+        values.push(p as f32);
+    }
+    values.push(outcome.mask as f32);
+    values.push(outcome.runs as f32);
+    values.push(outcome.chunks as f32);
+    values.push(outcome.fed_chunks as f32);
+    values.push(outcome.engine_mask as f32);
+    values.push(outcome.fallback_applied as u8 as f32);
+    values.push(outcome.analysis_channels as f32);
+    values.push(outcome.mono_unverified as u8 as f32);
+
+    let fv = FeatureVector {
+        algorithm_version: PSP_ENGINE_VERSION.into(),
+        feature_vector_version: 2,
+        values,
+    };
+    lib.store_analysis(moodwave_core::models::TrackId(track.id.0), &fv)
+        .map_err(|e| e.to_string())?;
+
+    let axes = ToneAxes {
+        scores: [0.0; 12],
+        weights_version: PSP_ENGINE_VERSION.into(),
+    };
+    let channels = ChannelScores {
+        scores: channel_scores(outcome.mask),
+        weights_version: PSP_ENGINE_VERSION.into(),
+    };
+    lib.store_classification(moodwave_core::models::TrackId(track.id.0), &axes, &channels)
+        .map_err(|e| e.to_string())
+}
+
+/// Read the whole library into a snapshot and send it to the UI.
+fn publish_snapshot(lib: &Library, tx: &Sender<EngineEvent>) {
+    let tracks = match lib.all_tracks() {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = tx.send(EngineEvent::Error(format!("snapshot: {e}")));
+            return;
+        }
+    };
+    let mut snap = LibrarySnapshot::default();
+    for t in tracks {
+        let membership = match lib.classification_for(moodwave_core::models::TrackId(t.id.0)) {
+            Ok((_axes, channels)) => {
+                let mut m = [false; N_CHANNELS];
+                for (i, s) in channels.scores.iter().enumerate().take(N_CHANNELS) {
+                    m[i] = *s >= 0.5;
+                }
+                m
+            }
+            // Unclassified (e.g. an unsupported-rate file): a real library
+            // member that belongs to no classifier channel. Never fabricated.
+            Err(_) => [false; N_CHANNELS],
+        };
+        snap.tracks.push(ClassifiedTrack {
+            id: t.id.0,
+            path: t.path.clone(),
+            title: t.title.clone().unwrap_or_default(),
+            artist: t.artist.clone().unwrap_or_default(),
+            album: t.album.clone().unwrap_or_default(),
+            duration_ms: t.duration_ms,
+            artwork: t.artwork.clone().unwrap_or_default(),
+            modified_epoch: t.modified_epoch,
+            channels: membership,
+        });
+    }
+    let _ = tx.send(EngineEvent::Snapshot(snap));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    const FIXTURES: [&str; 5] = ["tone.mp3", "tone.flac", "tone.ogg", "tone.m4a", "tone.wav"];
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mw-poc-engine-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("scratch dir");
+        d
+    }
+
+    /// Copy the repo's synthetic tone fixtures (never the user's library)
+    /// into a scratch music dir under `root`.
+    fn fixture_music_dir(root: &Path) -> PathBuf {
+        let dir = root.join("music");
+        std::fs::create_dir_all(&dir).expect("music dir");
+        // Shared repo fixtures: `fixtures/formats` at the workspace root
+        // (the same source the engine crates' tests use).
+        let src = format!("{}/../../fixtures/formats", env!("CARGO_MANIFEST_DIR"));
+        for f in FIXTURES {
+            std::fs::copy(format!("{src}/{f}"), dir.join(f)).expect("copy fixture");
+        }
+        dir
+    }
+
+    fn drain(rx: &Receiver<EngineEvent>) -> Vec<EngineEvent> {
+        let mut v = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            v.push(ev);
+        }
+        v
+    }
+
+    #[test]
+    fn pipeline_classifies_fixtures_and_skips_current() {
+        let root = scratch("pipe");
+        let music = fixture_music_dir(&root);
+        let db = root.join("library.db");
+        let mut lib = Library::open(&db).expect("open lib");
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+
+        scan_and_analyze(&mut lib, music.to_str().unwrap(), &cancel, &tx);
+        let events = drain(&rx);
+
+        // Ready + exactly one snapshot, no errors.
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Status(EngineStatus::Ready))),
+            "no Ready: {events:?}"
+        );
+        let errs: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::Error(_)))
+            .collect();
+        assert!(errs.is_empty(), "pipeline errors: {errs:?}");
+        let snaps: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::Snapshot(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(snaps.len(), 1);
+        let snap = snaps[0];
+        assert_eq!(snap.tracks.len(), FIXTURES.len(), "snapshot: {snap:?}");
+
+        // Every fixture got a real classification at the current engine
+        // version, with binary (0/1) channel scores.
+        for t in &snap.tracks {
+            let (_axes, ch) = lib
+                .classification_for(moodwave_core::models::TrackId(t.id))
+                .expect("classification stored");
+            assert_eq!(ch.weights_version, PSP_ENGINE_VERSION);
+            assert_eq!(ch.scores.len(), N_CHANNELS);
+            for s in &ch.scores {
+                assert!(*s == 0.0 || *s == 1.0, "non-binary score {s}");
+            }
+        }
+        // The frozen engine deterministically classifies the tone fixtures
+        // into at least one channel across the set (never fabricated: this
+        // asserts the real pipeline produced membership).
+        assert!(
+            snap.tracks.iter().any(|t| t.channels.iter().any(|&m| m)),
+            "no channel membership in {snap:?}"
+        );
+
+        // Second run: everything is current — no re-decode, no Analyzing.
+        scan_and_analyze(&mut lib, music.to_str().unwrap(), &cancel, &tx);
+        let events2 = drain(&rx);
+        assert!(
+            !events2
+                .iter()
+                .any(|e| matches!(e, EngineEvent::Status(EngineStatus::Analyzing { total, .. }) if *total > 0)),
+            "re-scan re-analyzed current tracks: {events2:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worker_thread_roundtrip_scan_delete_shutdown() {
+        let root = scratch("thread");
+        let music = fixture_music_dir(&root);
+        let db = root.join("library.db");
+        let (tx_cmd, rx_cmd) = mpsc::channel();
+        let (tx_evt, rx_evt) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = spawn(db.clone(), Arc::clone(&cancel), rx_cmd, tx_evt);
+
+        tx_cmd
+            .send(EngineCommand::ScanAndAnalyze {
+                music_dir: music.to_str().unwrap().to_string(),
+            })
+            .expect("send scan");
+
+        // Wait (bounded) for the post-scan snapshot with all fixtures.
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut final_snap = None;
+        while Instant::now() < deadline {
+            for ev in drain(&rx_evt) {
+                if let EngineEvent::Snapshot(s) = ev {
+                    if s.tracks.len() == FIXTURES.len() {
+                        final_snap = Some(s);
+                    }
+                }
+            }
+            if final_snap.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let snap = final_snap.expect("worker published full snapshot");
+        assert!(snap.tracks.iter().all(|t| !t.path.is_empty()));
+
+        // DeleteAll → empty snapshot.
+        tx_cmd.send(EngineCommand::DeleteAll).expect("send delete");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut emptied = false;
+        while Instant::now() < deadline && !emptied {
+            for ev in drain(&rx_evt) {
+                if let EngineEvent::Snapshot(s) = ev {
+                    emptied = s.tracks.is_empty();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(emptied, "DeleteAll did not publish an empty snapshot");
+
+        tx_cmd.send(EngineCommand::Shutdown).expect("send shutdown");
+        worker.join().expect("worker joins");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Wait (bounded) for a snapshot holding exactly `want` tracks.
+    fn wait_for_snapshot(
+        rx: &Receiver<EngineEvent>,
+        want: usize,
+        timeout: Duration,
+    ) -> LibrarySnapshot {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            for ev in drain(rx) {
+                if let EngineEvent::Snapshot(s) = ev {
+                    if s.tracks.len() == want {
+                        return s;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("no snapshot with {want} tracks within {timeout:?}");
+    }
+
+    /// Missing-file eviction end to end: scan, `RemoveTrack` one id, and the
+    /// worker must delete the row (cascading analysis + classification) and
+    /// republish a snapshot without it.
+    #[test]
+    fn worker_remove_track_evicts_and_republishes() {
+        let root = scratch("remove");
+        let music = fixture_music_dir(&root);
+        let db = root.join("library.db");
+        let (tx_cmd, rx_cmd) = mpsc::channel();
+        let (tx_evt, rx_evt) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker = spawn(db.clone(), Arc::clone(&cancel), rx_cmd, tx_evt);
+
+        tx_cmd
+            .send(EngineCommand::ScanAndAnalyze {
+                music_dir: music.to_str().unwrap().to_string(),
+            })
+            .expect("send scan");
+        let full = wait_for_snapshot(&rx_evt, FIXTURES.len(), Duration::from_secs(120));
+        let victim = full.tracks[0].clone();
+
+        // Evict: the refreshed snapshot must drop exactly the victim row.
+        tx_cmd
+            .send(EngineCommand::RemoveTrack { id: victim.id })
+            .expect("send remove");
+        let pruned = wait_for_snapshot(&rx_evt, FIXTURES.len() - 1, Duration::from_secs(10));
+        assert!(pruned.tracks.iter().all(|t| t.id != victim.id));
+
+        // The row (and its cascade) is really gone from the DB.
+        let lib = Library::open(&db).expect("reopen lib");
+        assert!(lib.track_by_path(&victim.path).expect("query").is_none());
+        assert_eq!(lib.all_tracks().expect("list").len(), FIXTURES.len() - 1);
+        assert!(lib
+            .classification_for(moodwave_core::models::TrackId(victim.id))
+            .is_err());
+
+        // Evicting an already-gone id is a no-op (no crash, library intact).
+        tx_cmd
+            .send(EngineCommand::RemoveTrack { id: victim.id })
+            .expect("send second remove");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(lib.all_tracks().expect("list").len(), FIXTURES.len() - 1);
+
+        tx_cmd.send(EngineCommand::Shutdown).expect("send shutdown");
+        worker.join().expect("worker joins");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The snapshot carries each track's embedded artwork bytes (empty =
+    /// none): the renderer decodes them for the now-playing cards and falls
+    /// back to the placeholder cover when absent.
+    #[test]
+    fn publish_snapshot_carries_artwork() {
+        let mut lib = Library::open_in_memory().unwrap();
+        let t = moodwave_core::models::Track {
+            id: moodwave_core::models::TrackId(0),
+            path: "/m/art.mp3".into(),
+            title: None,
+            artist: None,
+            album: None,
+            genre: None,
+            year: None,
+            duration_ms: 1,
+            size_bytes: 1,
+            modified_epoch: 1,
+            artwork: Some(b"art-bytes".to_vec()),
+        };
+        lib.upsert_track(&t).expect("upsert");
+        let (tx, rx) = mpsc::channel();
+        publish_snapshot(&lib, &tx);
+        let snap = drain(&rx)
+            .into_iter()
+            .find_map(|e| match e {
+                EngineEvent::Snapshot(s) => Some(s),
+                _ => None,
+            })
+            .expect("snapshot");
+        assert_eq!(snap.tracks[0].artwork, b"art-bytes");
+    }
+}
