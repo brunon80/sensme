@@ -76,6 +76,11 @@ pub struct Renderer {
     /// added.
     pub text_clip_mat: Material,
     /// Card-reflection render target (GL-oriented on both backends).
+    /// 1:1 with the scene RT below rt_scale 2 (the frozen 480×272
+    /// baselines sample it exactly); half resolution per axis from
+    /// rt_scale 2 up — the reflection is squashed + water-blurred and
+    /// sampled by normalized uv, so the halving is invisible on large
+    /// windows while bounding RT memory (see `rt_dims`).
     pub rt: RenderTarget,
     /// The full 480×272 logical scene, blitted to the window.
     pub scene_rt: RenderTarget,
@@ -95,8 +100,9 @@ pub struct Renderer {
     /// keeps text/edges crisp on large windows — the logical layout and
     /// all coordinates stay in 480×272 units).
     rt_scale: f32,
-    /// Scene-RT pixel dimensions (the water shader's px space — see
-    /// `draw_np`; equals 480×272 at rt_scale 1).
+    /// Scene-RT pixel dimensions — the water/text-clip shaders' px space
+    /// (see `draw_np`). Tracks the SCENE RT, never the (possibly
+    /// half-resolution) reflection RT; equals 480×272 at rt_scale 1.
     rt_px: (u32, u32),
     /// Backdrop/tile bake resolution bucket (× the 480×272 logical
     /// screen). Follows the window's fit scale (capped at
@@ -142,8 +148,12 @@ impl Renderer {
         // the frozen 480×272 baselines sample exactly these bakes.
         let (tile_tex, baked_rgba) = bake_channel_assets(1).await;
         let shadow = bake_shadow_texture(CANVAS_H);
-        let rt = render_target(CANVAS_W as u32, CANVAS_H as u32);
-        let scene_rt = render_target(CANVAS_W as u32, CANVAS_H as u32);
+        // Startup is always rt_scale 1: both RTs are 480×272 and the
+        // reflection stays 1:1 (the frozen baselines sample exactly
+        // these — see `rt_dims`).
+        let ((scene_w, scene_h), (refl_w, refl_h)) = rt_dims(1.0);
+        let rt = render_target(refl_w, refl_h);
+        let scene_rt = render_target(scene_w, scene_h);
         // Typography: Source Sans 3 (the token family's clean-room
         // stand-in for the PSP font, SIL OFL — assets/fonts/LICENSE.md).
         // Glyphs rasterize at their on-RT pixel size (`raster_px`) for
@@ -195,7 +205,7 @@ impl Renderer {
             width: CANVAS_W,
             height: CANVAS_H,
             rt_scale: 1.0,
-            rt_px: (CANVAS_W as u32, CANVAS_H as u32),
+            rt_px: (scene_w, scene_h),
             bake_bucket: 1,
             pending_bucket: None,
             cur_entry: Entry::Daytime,
@@ -213,28 +223,30 @@ impl Renderer {
 
     /// Window size changed: the blit mapping follows, and the scene RTs
     /// are recreated at the letterbox viewport's pixel size (capped at
-    /// `MAX_RT_SCALE`× the logical screen) so large windows render at
-    /// native sharpness. The logical scene stays 480×272: every camera
-    /// maps logical units onto the full RT, so only rasterization
-    /// resolution changes — never layout or coordinates (Phase 6
-    /// letterbox architecture, resolution bug fix).
+    /// `MAX_RT_SCALE`× the logical screen; the reflection RT goes
+    /// half-resolution from scale 2 up — see `rt_dims`) so large windows
+    /// render at native sharpness. The logical scene stays 480×272:
+    /// every camera maps logical units onto the full RT, so only
+    /// rasterization resolution changes — never layout or coordinates
+    /// (Phase 6 letterbox architecture, resolution bug fix).
     pub fn resize(&mut self, w: u32, h: u32) {
         self.width = (w.max(1)) as f32;
         self.height = (h.max(1)) as f32;
         let fit = crate::viewport::fit(self.width, self.height);
         let s = fit.scale.clamp(1.0, MAX_RT_SCALE);
         if (s - self.rt_scale).abs() > 0.01 {
-            let rw = ((CANVAS_W * s).round() as u32).max(1);
-            let rh = ((CANVAS_H * s).round() as u32).max(1);
-            self.scene_rt = render_target(rw, rh);
+            let ((sw, sh), (rw, rh)) = rt_dims(s);
+            self.scene_rt = render_target(sw, sh);
             self.rt = render_target(rw, rh);
             self.refl_cam.render_target = Some(self.rt.clone());
             self.rt_scale = s;
-            self.rt_px = (rw, rh);
+            // The water/text-clip shaders' px space is the SCENE RT's —
+            // never the (possibly half-resolution) reflection RT's.
+            self.rt_px = (sw, sh);
         }
         // Backdrop/tile textures must follow the RT resolution too: the
         // water shader samples the backdrop photo by normalized uv, so a
-        // 480×272 bake stretched over an 8× RT reads as heavy blur (the
+        // 480×272 bake stretched over a 6× RT reads as heavy blur (the
         // reported fullscreen background blur). Queue a re-bake at the
         // ceil of the fit scale (debounced by the main loop — decoding
         // 16 JPEGs must not run per resize event).
@@ -1975,15 +1987,40 @@ fn raster_px(size: f32, rt_scale: f32) -> u16 {
     (size * rt_scale).round().clamp(MIN_RASTER, MAX_RASTER) as u16
 }
 
-/// Scene-RT supersampling cap (× the 480×272 logical screen). 8× keeps
-/// even a 4K window pixel-exact while bounding RT memory (~33 MB).
-const MAX_RT_SCALE: f32 = 8.0;
+/// Scene-RT supersampling cap (× the 480×272 logical screen). 6× caps
+/// each RT at 2880×1632×4 B ≈ 18.8 MB — 4K windows get 6× supersampling
+/// (beyond 4× is not perceptible); the old 8× cap bounded at ~33 MB each.
+const MAX_RT_SCALE: f32 = 6.0;
 
 /// Backdrop/tile bake cap (× the 480×272 logical screen). 4× covers
 /// typical maximized windows (fit scale ≤ 4) at ~133 MB of RGBA for all
 /// 16 backdrops; beyond that the backdrop is mildly soft while geometry
-/// and text stay sharp (MAX_RT_SCALE 8).
+/// and text stay sharp (MAX_RT_SCALE 6).
 const MAX_BAKE_SCALE: u32 = 4;
+
+/// Render-target dimensions for a scene-RT supersampling factor
+/// `rt_scale`: `((scene_w, scene_h), (refl_w, refl_h))`.
+///
+/// The scene RT is the letterbox viewport at `round(480·s) × round(272·s)`
+/// (≥1 px per axis). The card-reflection RT matches it below `s = 2.0`
+/// — the gate that keeps the frozen 480×272 baseline shots (rt_scale 1)
+/// pixel-identical — and from `s = 2.0` up renders at half resolution
+/// per axis (floor, ≥1 px). The reflection is a squashed, water-blurred
+/// mirror sampled by normalized uv (resolution-independent), so the
+/// halving is invisible on large windows while bounding RT memory
+/// (each RT costs 4 bytes per pixel). Pure — no GL context needed.
+fn rt_dims(rt_scale: f32) -> ((u32, u32), (u32, u32)) {
+    let scene = (
+        ((CANVAS_W * rt_scale).round() as u32).max(1),
+        ((CANVAS_H * rt_scale).round() as u32).max(1),
+    );
+    let refl = if rt_scale >= 2.0 {
+        ((scene.0 / 2).max(1), (scene.1 / 2).max(1))
+    } else {
+        scene
+    };
+    (scene, refl)
+}
 
 /// All channel entries shown on the grid (boot grid, channels.rs).
 const ALL_ENTRIES: [Entry; 16] = [
@@ -2613,11 +2650,31 @@ mod tests {
         // Phase 7 sharpness fix: 1:1 atlas→RT sampling at the
         // supersampled sizes (the old fixed 96·rt_scale over-rasterized
         // and blurred under bilinear without mipmaps).
-        assert_eq!(raster_px(16.0, 8.0), 128); // clock/name at max RT scale
+        assert_eq!(raster_px(16.0, 6.0), 96); // clock/name at max RT scale (6× cap)
         assert_eq!(raster_px(6.0, 4.0), 32); // body text, floor
         assert_eq!(raster_px(4.0, 1.0), 32); // caption at 1× (floor)
         assert_eq!(raster_px(16.0, 1.0), 32); // name at 1× (floor, not 96)
         assert_eq!(raster_px(16.0, 100.0), 1024); // cap bounds atlas pressure
+    }
+
+    /// Render-target sizing (perf plan Item 5): the scene RT follows the
+    /// supersampling factor; the reflection RT is 1:1 below scale 2 (the
+    /// frozen 480×272 baselines stay pixel-exact) and half resolution per
+    /// axis from scale 2 up. Pure function — no GL context.
+    #[test]
+    fn rt_dims_baseline_gate_and_cap() {
+        // Baseline window: both RTs 480×272 (shot mode is a no-op here).
+        assert_eq!(rt_dims(1.0), ((480, 272), (480, 272)));
+        // Just below the halving gate: reflection stays full-res.
+        assert_eq!(rt_dims(1.99), ((955, 541), (955, 541)));
+        // At the gate: scene 960×544, reflection halves to 480×272.
+        assert_eq!(rt_dims(2.0), ((960, 544), (480, 272)));
+        // 1080p fullscreen fit ≈ 3.97: scene 1906×1080, reflection 953×540.
+        assert_eq!(rt_dims(3.97), ((1906, 1080), (953, 540)));
+        // The 6× cap: scene 2880×1632 (≈18.8 MB RGBA), reflection 1440×816.
+        assert_eq!(rt_dims(6.0), ((2880, 1632), (1440, 816)));
+        // Degenerate scale never yields a zero-sized RT.
+        assert_eq!(rt_dims(0.0), ((1, 1), (1, 1)));
     }
 
     #[test]
