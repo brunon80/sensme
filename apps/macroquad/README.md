@@ -140,9 +140,13 @@ selection" instead of faking one).
   isolated playback, native folder picker on its own `rfd`+tokio thread),
   `main` (window, screen state machine, shot/bench modes).
 - `assets/` — channel backdrops (JPEG, re-encoded for the 480×272 canvas),
-  the daytime backdrop (`bg_day.png`), test covers, Source Sans 3 fonts
-  (SIL OFL). Clean-room/user-provided only — no Sony assets (AGENTS.md §7;
-  provenance in the production repo's `docs/UI_REFERENCES/PROVENANCE.md`).
+  the daytime backdrop (`bg_day.png`), test covers (`covers/` — dev-only
+  fixtures, not shipped by the installer; tracks without embedded art draw
+  the synthesized placeholder, `src/placeholder.rs`), Source Sans 3 fonts
+  (SIL OFL), placeholder glyph layers (`placeholder/`, embedded into the
+  binary via `include_bytes!`). Clean-room/user-provided only — no Sony
+  assets (AGENTS.md §7; provenance in the production repo's
+  `docs/UI_REFERENCES/PROVENANCE.md`).
 - `reference/` — `tokens.json` (read-only copy of
   `contracts/design-tokens/tokens.json`; all visual values must come from
   here — never hardcode ad-hoc values, AGENTS.md §6) and
@@ -160,6 +164,36 @@ are too slow/flaky for cargo+MSVC). Since the integration the shell is a
 workspace member, so the Windows-local copy must mirror the whole repository
 (the engine crates + `fixtures/` live outside this directory); see
 `tools/README.md`.
+
+### Windows installer
+
+`installer/` builds the single-file Windows setup (Inno Setup 6):
+
+```bat
+installer\build_installer.bat
+```
+
+One-time prereq on top of the MSVC + Rust workflow above:
+`winget install -e --id JRSoftware.InnoSetup`. The script then
+
+1. runs `cargo build --release -p sensme-poc` (workspace `target\release\`),
+2. injects the crate version into the script (`/DMyAppVersion`, parsed from
+   `Cargo.toml` so installer / exe / script never drift),
+3. compiles `installer\moodwave.iss` → `installer\dist\Moodwave-<ver>-Setup.exe`.
+
+The setup wizard: pick the install folder (default `%ProgramFiles%\Moodwave`),
+then — on the *Select Additional Tasks* page — it **asks whether to create a
+desktop shortcut** (default: yes). The shortcut, the setup exe, the installed
+exe's Explorer/taskbar icon and the *Apps & Features* entry all use the
+Moodwave web mark: `apps/web/public/icons/icon-512.png`, generated into
+`installer\app.ico` (multi-resolution 16–256 px) and embedded into the exe at
+build time (`build.rs` + `winres`, target-gated so it never touches
+Linux/macOS builds). Shortcuts set *WorkingDir* to the install folder — the
+shell loads `assets/` relative to its CWD.
+
+Uninstall is standard Windows: *Apps & Features → Moodwave → Uninstall*
+(Inno's `unins000.exe`) removes the program files and the desktop shortcut
+the installer created.
 
 ## Boundary rules (post-integration)
 

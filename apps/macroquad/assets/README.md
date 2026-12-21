@@ -8,8 +8,12 @@ production repo):
   `sensme/docs/UI_REFERENCES/PROVENANCE.md`). Used for side-by-side visual
   comparison at the 480×272 logical resolution.
 
-Album artwork for the stack: the production app pulls embedded artwork from
-the user's IndexedDB library at runtime. For the PoC, extract a fixed set of
-square JPEG test covers (e.g. from the MP3s in the repo root) with
-`ffmpeg`/`id3v2` and store them here as `cover_01.jpg` … so both renderers
-draw identical textures. (Not done in Phase 1.)
+Album artwork for the stack: the production app extracts embedded artwork
+from the user's library at runtime. `covers/` holds PoC-era dev-only test
+fixtures (a fixed set of square test covers extracted with `ffmpeg`/`id3v2`
+from MP3s in the repo root, so both renderers could draw identical textures)
+— they are NOT shipped by the Windows installer and the shell no longer
+loads them at all: tracks without embedded art draw the synthesized
+placeholder (radial channel gradient + glyph, web parity — `src/
+placeholder.rs`; glyph layers live in `placeholder/` and are embedded into
+the binary via `include_bytes!`).

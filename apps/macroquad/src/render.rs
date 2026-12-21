@@ -51,11 +51,13 @@ pub struct Renderer {
     /// window; re-baked on window resize so the water/backdrop layer
     /// stays sharp on supersampled scene RTs).
     baked_rgba: std::collections::HashMap<&'static str, Vec<u8>>,
-    pub covers: Vec<Texture2D>,
     /// Per-track album-art textures (track id → decoded cover), filled on
     /// first draw from the queue entry's embedded bytes; tracks without art
-    /// keep drawing the placeholder `covers`.
+    /// draw the synthesized placeholder instead (see `placeholder`).
     cover_cache: std::collections::HashMap<u64, Texture2D>,
+    /// Synthesized no-art placeholders, cached per carousel entry (the web
+    /// shell caches its placeholder texture per entry the same way).
+    placeholder_cache: std::collections::HashMap<crate::channels::Entry, Texture2D>,
     /// Last logged furniture layout state (the `np-furniture` stderr seam).
     last_furniture_dbg: Option<String>,
     pub shadow: Texture2D,
@@ -134,15 +136,6 @@ impl Renderer {
             .await
             .expect("assets/bg_day.png must exist (see assets/README.md)");
         let backdrop = bake_backdrop(&backdrop_img, CANVAS_W as u32, CANVAS_H as u32);
-        let mut covers = Vec::new();
-        for i in 1..=6 {
-            let path = format!("assets/covers/cover_{i:02}.png");
-            covers.push(
-                load_texture(&path)
-                    .await
-                    .unwrap_or_else(|e| panic!("{path}: {e}")),
-            );
-        }
         // Channel tile photos (scene.ts PHOTO_MAP names under assets/bg/).
         // The same images are the per-channel backdrop crops (scene.ts
         // PHOTO_MAP), so bake both from one load. Bucket 1 at startup:
@@ -167,8 +160,8 @@ impl Renderer {
         Self {
             backdrop,
             baked_rgba,
-            covers,
             cover_cache: std::collections::HashMap::new(),
+            placeholder_cache: std::collections::HashMap::new(),
             last_furniture_dbg: None,
             shadow,
             tile_tex,
@@ -350,6 +343,7 @@ impl Renderer {
         &mut self,
         scene: &Scene,
         queue: &[crate::appcore::QueueEntry],
+        entry: Entry,
         t: f32,
         dim: f32,
     ) {
@@ -391,7 +385,7 @@ impl Renderer {
         for st in scene.draw_order() {
             let f = refl_frame(&self.refl_cam, st);
             let alpha = (st.cur.opacity * 255.0) as u8;
-            let cover = self.cover_for(st.id, queue);
+            let cover = self.cover_for(st.id, queue, entry);
             draw_mesh(&quad_mesh(f, alpha, &cover));
         }
 
@@ -425,16 +419,21 @@ impl Renderer {
                 self.card_cam.aspect,
                 scale,
             );
-            let cover = self.cover_for(st.id, queue);
+            let cover = self.cover_for(st.id, queue, entry);
             draw_mesh(&quad_mesh(f, alpha, &cover));
         }
     }
 
     /// The card's cover texture: the file's embedded album art (decoded and
-    /// cached per track id on first draw), or the placeholder cover when
-    /// the file carries none — web parity: NowPlaying falls back to its
+    /// cached per track id on first draw), or the synthesized placeholder
+    /// when the file carries none — web parity: NowPlaying falls back to its
     /// placeholder card for tracks without embedded art.
-    fn cover_for(&mut self, st_id: usize, queue: &[crate::appcore::QueueEntry]) -> Texture2D {
+    fn cover_for(
+        &mut self,
+        st_id: usize,
+        queue: &[crate::appcore::QueueEntry],
+        entry: Entry,
+    ) -> Texture2D {
         if let Some(q) = queue.get(st_id) {
             if !q.artwork.is_empty() {
                 if let Some(tex) = self.cover_cache.get(&q.id) {
@@ -447,7 +446,17 @@ impl Renderer {
                 // Undecodable bytes: fall through to the placeholder.
             }
         }
-        self.covers[st_id % self.covers.len()].clone()
+        self.placeholder_for(entry)
+    }
+
+    /// The entry's synthesized placeholder texture (cached per entry).
+    fn placeholder_for(&mut self, entry: Entry) -> Texture2D {
+        if let Some(t) = self.placeholder_cache.get(&entry) {
+            return t.clone();
+        }
+        let t = crate::placeholder::synthesize(entry);
+        self.placeholder_cache.insert(entry, t.clone());
+        t
     }
 
     /// Dark scrim between the dimmed now-playing and the grid.

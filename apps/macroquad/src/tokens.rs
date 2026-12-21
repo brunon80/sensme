@@ -380,6 +380,248 @@ pub const CHANNEL_HUES: [(&str, [f32; 3]); 13] = [
     ),
 ];
 
+/// Per-channel hue *pairs* (`color.channelHues[i][0..2]`, token key order —
+/// the same order as CHANNEL_HUES): the two gradient stops of the web
+/// placeholder artwork (`cards3d.ts` `placeholderTexture`, stops 0 / 0.55).
+/// Drift-guarded by `placeholder_hues_match_reference_json` in the tests.
+pub const CHANNEL_HUE_PAIRS: [([f32; 3], [f32; 3]); 13] = [
+    // energetic
+    (
+        [
+            0xE0 as f32 / 255.0,
+            0x6A as f32 / 255.0,
+            0x6A as f32 / 255.0,
+        ],
+        [
+            0xE8 as f32 / 255.0,
+            0x9A as f32 / 255.0,
+            0x55 as f32 / 255.0,
+        ],
+    ),
+    // relax
+    (
+        [
+            0x6F as f32 / 255.0,
+            0xC7 as f32 / 255.0,
+            0xE8 as f32 / 255.0,
+        ],
+        [
+            0x5F as f32 / 255.0,
+            0xC2 as f32 / 255.0,
+            0xB8 as f32 / 255.0,
+        ],
+    ),
+    // upbeat
+    (
+        [
+            0xE8 as f32 / 255.0,
+            0xD2 as f32 / 255.0,
+            0x6A as f32 / 255.0,
+        ],
+        [
+            0xB8 as f32 / 255.0,
+            0xD2 as f32 / 255.0,
+            0x5E as f32 / 255.0,
+        ],
+    ),
+    // mellow
+    (
+        [
+            0x6F as f32 / 255.0,
+            0xA8 as f32 / 255.0,
+            0xF0 as f32 / 255.0,
+        ],
+        [
+            0x9A as f32 / 255.0,
+            0x8C as f32 / 255.0,
+            0xF5 as f32 / 255.0,
+        ],
+    ),
+    // lounge
+    (
+        [
+            0x9A as f32 / 255.0,
+            0x8C as f32 / 255.0,
+            0xF5 as f32 / 255.0,
+        ],
+        [
+            0xE0 as f32 / 255.0,
+            0x6C as f32 / 255.0,
+            0xE0 as f32 / 255.0,
+        ],
+    ),
+    // emotional
+    (
+        [
+            0x7C as f32 / 255.0,
+            0xC9 as f32 / 255.0,
+            0x6F as f32 / 255.0,
+        ],
+        [
+            0x5F as f32 / 255.0,
+            0xC2 as f32 / 255.0,
+            0xB8 as f32 / 255.0,
+        ],
+    ),
+    // dance
+    (
+        [
+            0xE0 as f32 / 255.0,
+            0x6C as f32 / 255.0,
+            0xE0 as f32 / 255.0,
+        ],
+        [
+            0xE0 as f32 / 255.0,
+            0x6A as f32 / 255.0,
+            0x6A as f32 / 255.0,
+        ],
+    ),
+    // extreme
+    (
+        [
+            0xE0 as f32 / 255.0,
+            0x6A as f32 / 255.0,
+            0x6A as f32 / 255.0,
+        ],
+        [
+            0xC6 as f32 / 255.0,
+            0x28 as f32 / 255.0,
+            0x28 as f32 / 255.0,
+        ],
+    ),
+    // morning
+    (
+        [
+            0xE8 as f32 / 255.0,
+            0xD2 as f32 / 255.0,
+            0x6A as f32 / 255.0,
+        ],
+        [
+            0xE8 as f32 / 255.0,
+            0xB4 as f32 / 255.0,
+            0x55 as f32 / 255.0,
+        ],
+    ),
+    // daytime
+    (
+        [
+            0x6F as f32 / 255.0,
+            0xC7 as f32 / 255.0,
+            0xE8 as f32 / 255.0,
+        ],
+        [
+            0xE8 as f32 / 255.0,
+            0xD2 as f32 / 255.0,
+            0x6A as f32 / 255.0,
+        ],
+    ),
+    // evening
+    (
+        [
+            0xE8 as f32 / 255.0,
+            0x9A as f32 / 255.0,
+            0x55 as f32 / 255.0,
+        ],
+        [
+            0xE0 as f32 / 255.0,
+            0x6C as f32 / 255.0,
+            0xE0 as f32 / 255.0,
+        ],
+    ),
+    // night
+    (
+        [
+            0x6F as f32 / 255.0,
+            0xA8 as f32 / 255.0,
+            0xF0 as f32 / 255.0,
+        ],
+        [
+            0x9A as f32 / 255.0,
+            0x8C as f32 / 255.0,
+            0xF5 as f32 / 255.0,
+        ],
+    ),
+    // midnight
+    (
+        [
+            0x9A as f32 / 255.0,
+            0x8C as f32 / 255.0,
+            0xF5 as f32 / 255.0,
+        ],
+        [
+            0xE0 as f32 / 255.0,
+            0x6C as f32 / 255.0,
+            0xE0 as f32 / 255.0,
+        ],
+    ),
+];
+
+/// `color.dotPalette` (spectrum order, 12 colors): the shuffle entry's
+/// placeholder hue pair takes its first two (web `entryHues`:
+/// `dotPalette.slice(0, 5)` → gradient stops 0 / 0.55).
+pub const DOT_PALETTE: [[f32; 3]; 12] = [
+    [
+        0xE0 as f32 / 255.0,
+        0x6C as f32 / 255.0,
+        0xE0 as f32 / 255.0,
+    ],
+    [
+        0x9A as f32 / 255.0,
+        0x8C as f32 / 255.0,
+        0xF5 as f32 / 255.0,
+    ],
+    [
+        0x6F as f32 / 255.0,
+        0xA8 as f32 / 255.0,
+        0xF0 as f32 / 255.0,
+    ],
+    [
+        0x6F as f32 / 255.0,
+        0xC7 as f32 / 255.0,
+        0xE8 as f32 / 255.0,
+    ],
+    [
+        0x7C as f32 / 255.0,
+        0xC9 as f32 / 255.0,
+        0x6F as f32 / 255.0,
+    ],
+    [
+        0xE8 as f32 / 255.0,
+        0xD2 as f32 / 255.0,
+        0x6A as f32 / 255.0,
+    ],
+    [
+        0xE8 as f32 / 255.0,
+        0x9A as f32 / 255.0,
+        0x55 as f32 / 255.0,
+    ],
+    [
+        0xE0 as f32 / 255.0,
+        0x6A as f32 / 255.0,
+        0x6A as f32 / 255.0,
+    ],
+    [
+        0xE8 as f32 / 255.0,
+        0x7B as f32 / 255.0,
+        0xA8 as f32 / 255.0,
+    ],
+    [
+        0xB8 as f32 / 255.0,
+        0xD2 as f32 / 255.0,
+        0x5E as f32 / 255.0,
+    ],
+    [
+        0x5F as f32 / 255.0,
+        0xC2 as f32 / 255.0,
+        0xB8 as f32 / 255.0,
+    ],
+    [
+        0xE8 as f32 / 255.0,
+        0xB4 as f32 / 255.0,
+        0x55 as f32 / 255.0,
+    ],
+];
+
 /// Caption strip (`layout.edgePad`, `layout.caption`, `type.caption`).
 pub mod caption {
     /// Left inset, vw fraction.
@@ -494,6 +736,67 @@ pub mod camera {
 
 #[cfg(test)]
 mod tests {
+    /// Guard the placeholder hue tables against the token copy: parse
+    /// `reference/tokens.json` and compare every channel's first + second
+    /// hue and the whole dot palette (the web placeholder gradient reads
+    /// the same tokens at runtime).
+    #[test]
+    fn placeholder_hues_match_reference_json() {
+        use super::*;
+        let raw = include_str!("../reference/tokens.json");
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let hex = |s: &str| -> [f32; 3] {
+            let h = s.strip_prefix('#').unwrap();
+            let byte = |i: usize| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap();
+            [
+                byte(0) as f32 / 255.0,
+                byte(1) as f32 / 255.0,
+                byte(2) as f32 / 255.0,
+            ]
+        };
+        let names = [
+            "energetic",
+            "relax",
+            "upbeat",
+            "mellow",
+            "lounge",
+            "emotional",
+            "dance",
+            "extreme",
+            "morning",
+            "daytime",
+            "evening",
+            "night",
+            "midnight",
+        ];
+        let hues = &v["color"]["channelHues"];
+        for (i, name) in names.iter().enumerate() {
+            let jh = hues[name].as_array().unwrap();
+            assert!(jh.len() >= 2, "{name}: tokens.json needs two hues");
+            let (c0, c1) = CHANNEL_HUE_PAIRS[i];
+            let (j0, j1) = (hex(jh[0].as_str().unwrap()), hex(jh[1].as_str().unwrap()));
+            for (a, b) in c0.iter().zip(j0) {
+                assert!((a - b).abs() < 1e-3, "{name} hue 0 drift");
+            }
+            for (a, b) in c1.iter().zip(j1) {
+                assert!((a - b).abs() < 1e-3, "{name} hue 1 drift");
+            }
+            // The dot grid's first hue stays the same table entry.
+            assert_eq!(CHANNEL_HUES[i].0, *name, "{name} order drift");
+            for (a, b) in CHANNEL_HUES[i].1.iter().zip(j0) {
+                assert!((a - b).abs() < 1e-3, "{name} CHANNEL_HUES drift");
+            }
+        }
+        let dp = v["color"]["dotPalette"].as_array().unwrap();
+        assert_eq!(DOT_PALETTE.len(), dp.len(), "dotPalette length drift");
+        for (i, s) in dp.iter().enumerate() {
+            let j = hex(s.as_str().unwrap());
+            for (a, b) in DOT_PALETTE[i].iter().zip(j) {
+                assert!((a - b).abs() < 1e-3, "dotPalette[{i}] drift");
+            }
+        }
+    }
+
     /// Guard against drift between these constants and the token copy.
     /// Checks the exact numeric literals in `reference/tokens.json`.
     #[test]

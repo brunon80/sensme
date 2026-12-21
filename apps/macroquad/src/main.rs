@@ -34,6 +34,7 @@ mod glinfo;
 mod marquee;
 mod npview;
 mod options;
+mod placeholder;
 mod render;
 mod scene;
 mod shaders;
@@ -222,6 +223,10 @@ struct App {
     /// interactive mode; the deterministic fallback queue in shot mode) and the
     /// current track's real channel membership (None → fabricated shot dots).
     queue: Vec<QueueEntry>,
+    /// The carousel entry the current queue was built from — drives the
+    /// no-art placeholder's hue pair + glyph (web `entryHues`). Shuffle is
+    /// the deterministic default (shot/bench mode has no engine context).
+    queue_entry: Entry,
     membership: Option<[bool; N_CHANNELS]>,
     /// Engine update state (App.tsx `UpdateState`): first-run progress
     /// card on the empty screen, corner indicator elsewhere (None-ness
@@ -254,7 +259,7 @@ struct App {
 /// Map a backdrop entry to its `tokens::CHANNEL_HUES` dot index
 /// (None for entries outside the 12+1 hue table: Favourites, Shuffle,
 /// Newly).
-fn hue_index(e: Entry) -> Option<usize> {
+pub(crate) fn hue_index(e: Entry) -> Option<usize> {
     let name = match e {
         Entry::Energetic => "energetic",
         Entry::Relax => "relax",
@@ -356,6 +361,7 @@ impl App {
             settings: MenuSettings::default(),
             npv: NpView::new(0.0),
             queue: appcore::fallback_queue(),
+            queue_entry: Entry::Shuffle,
             membership: None,
             update: UpdateState::idle(),
             update_err_base: 0,
@@ -382,6 +388,7 @@ impl App {
         if let Some(e) = self.ch.select(self.sim_t) {
             core.set_channel(e);
             self.queue = core.now_playing.clone();
+            self.queue_entry = core.current_channel.unwrap_or(Entry::Shuffle);
             if self.queue.is_empty() {
                 // Honest empty-channel path (Phase 9): the real library has
                 // no tracks for this entry — never fabricate a queue. The
@@ -447,6 +454,7 @@ impl App {
             core.set_channel(entry);
         }
         self.queue = core.now_playing.clone();
+        self.queue_entry = core.current_channel.unwrap_or(Entry::Shuffle);
         self.scene.reset(self.queue.len(), self.sim_t);
         self.sync_membership();
         // PSP: the boot opens already playing (autoplay policy may
@@ -805,6 +813,7 @@ async fn main() {
             }
             if core.current_channel.is_some() {
                 app.queue = core.now_playing.clone();
+                app.queue_entry = core.current_channel.unwrap_or(Entry::Shuffle);
                 if app.queue.is_empty() {
                     // The open channel's queue emptied (external deletes;
                     // the menu wipe lands on Empty directly): honest
@@ -1596,7 +1605,7 @@ fn draw_frame(app: &mut App, renderer: &mut Renderer) {
     if matches!(app.screen, Screen::Boot | Screen::Empty) && !app.scene.is_empty() {
         app.scene.clear_cards();
     }
-    renderer.draw_np(&app.scene, &app.queue, water_t, dim);
+    renderer.draw_np(&app.scene, &app.queue, app.queue_entry, water_t, dim);
     // Now-playing furniture (Phase 8): text block z 20 + dot grid,
     // drawn above the cards but BELOW the grid scrim (z 30) so the
     // grid-open dim + scrim apply to it (styles.css `.nowplaying.dim`
@@ -1960,7 +1969,7 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
     if matches!(app.screen, Screen::Boot | Screen::Empty) && !app.scene.is_empty() {
         app.scene.clear_cards();
     }
-    renderer.draw_np(&app.scene, &app.queue, water_t, dim);
+    renderer.draw_np(&app.scene, &app.queue, app.queue_entry, water_t, dim);
     if app.screen == Screen::NowPlaying || grid_on {
         renderer.draw_np_furniture(
             &app.npv,

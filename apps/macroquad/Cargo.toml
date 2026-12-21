@@ -78,3 +78,12 @@ image = { version = "0.24", default-features = false, features = ["jpeg", "png"]
 # kernel32), so libc is not needed there (Phase 5).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Windows exe resource embedding: the installer/desktop shortcut/taskbar show
+# the Moodwave web mark (installer/app.ico; see build.rs). Build-only —
+# justification per AGENTS.md §2: pure-Rust .rc generator that drives the
+# Windows SDK's rc.exe already present on every MSVC machine; links nothing
+# into the binary beyond the compiled resource. Target-gated, so Linux/macOS
+# hosts never compile or download it.
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
