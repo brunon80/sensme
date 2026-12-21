@@ -26,6 +26,11 @@ pub struct Track {
     pub size_bytes: u64,
     /// File modification time, unix epoch seconds.
     pub modified_epoch: i64,
+    /// Embedded album-art bytes as carried by the file's tag (JPEG/PNG —
+    /// the bytes are stored verbatim, the format is whatever the file uses),
+    /// `None` when the file has no embedded art. Shells display it on the
+    /// now-playing cards and fall back to a placeholder when absent.
+    pub artwork: Option<Vec<u8>>,
 }
 
 /// A versioned, normalized feature vector produced by `moodwave-audio`.

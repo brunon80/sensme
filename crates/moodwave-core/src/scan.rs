@@ -98,6 +98,17 @@ fn scan_one(lib: &mut Library, path: &Path) -> Result<ScanOutcome, CoreError> {
     let duration_ms = tagged.properties().duration().as_millis() as u64;
 
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+    // Embedded album art (front cover preferred): stored verbatim so shells
+    // can display the file's own art; empty pictures are treated as none.
+    let artwork = tag
+        .and_then(|t| {
+            t.pictures()
+                .iter()
+                .find(|p| p.pic_type() == lofty::picture::PictureType::CoverFront)
+                .or_else(|| t.pictures().first())
+                .map(|p| p.data().to_vec())
+        })
+        .filter(|bytes| !bytes.is_empty());
     let track = Track {
         id: TrackId(0),
         path: path_str,
@@ -109,6 +120,7 @@ fn scan_one(lib: &mut Library, path: &Path) -> Result<ScanOutcome, CoreError> {
         duration_ms,
         size_bytes,
         modified_epoch,
+        artwork,
     };
     let existed = lib.track_by_path(&track.path)?.is_some();
     lib.upsert_track(&track)?;

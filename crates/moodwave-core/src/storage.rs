@@ -13,7 +13,7 @@ use crate::error::CoreError;
 use crate::models::{ChannelScores, FeatureVector, ToneAxes, Track, TrackId};
 
 /// Current schema version. Migrations are numbered and additive.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// Open (creating if needed) the library database at `path`.
 pub struct Library {
@@ -72,7 +72,18 @@ impl Library {
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
-        debug_assert_eq!(SCHEMA_VERSION, 1);
+        if version < 2 {
+            // v2: embedded album art per track (shells display it on the
+            // now-playing cards; NULL = the file carries no embedded art).
+            conn.execute_batch(
+                "BEGIN;
+                ALTER TABLE tracks ADD COLUMN artwork BLOB;
+                PRAGMA user_version = 2;
+                COMMIT;",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+        debug_assert_eq!(SCHEMA_VERSION, 2);
         Ok(Self { conn })
     }
 
@@ -84,14 +95,15 @@ impl Library {
         self.conn
             .execute(
                 "INSERT INTO tracks (path, title, artist, album, genre, year,
-                                     duration_ms, size_bytes, modified_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                                     duration_ms, size_bytes, modified_epoch, artwork)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(path) DO UPDATE SET
                      title = excluded.title, artist = excluded.artist,
                      album = excluded.album, genre = excluded.genre,
                      year = excluded.year, duration_ms = excluded.duration_ms,
                      size_bytes = excluded.size_bytes,
-                     modified_epoch = excluded.modified_epoch",
+                     modified_epoch = excluded.modified_epoch,
+                     artwork = excluded.artwork",
                 params![
                     track.path,
                     track.title,
@@ -101,7 +113,8 @@ impl Library {
                     track.year.map(|y| y as i64),
                     track.duration_ms as i64,
                     track.size_bytes as i64,
-                    track.modified_epoch
+                    track.modified_epoch,
+                    track.artwork.as_deref(),
                 ],
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -116,10 +129,24 @@ impl Library {
         Ok(TrackId(id as u64))
     }
 
+    /// Delete one track (keyed by id) together with its analysis and
+    /// classification rows (the foreign keys cascade). Used by shells that
+    /// store location references instead of copying audio: when a referenced
+    /// file is found missing at playback time the track is evicted from the
+    /// library rather than kept as a dangling reference.
+    /// Returns `true` when a row existed and was deleted.
+    pub fn delete_track(&mut self, id: TrackId) -> Result<bool, CoreError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM tracks WHERE id = ?1", params![id.0 as i64])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(n > 0)
+    }
+
     pub fn track_by_path(&self, path: &str) -> Result<Option<Track>, CoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, path, title, artist, album, genre, year, duration_ms, size_bytes, modified_epoch FROM tracks WHERE path = ?1")
+            .prepare("SELECT id, path, title, artist, album, genre, year, duration_ms, size_bytes, modified_epoch, artwork FROM tracks WHERE path = ?1")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let mut rows = stmt
             .query_map(params![path], row_to_track)
@@ -133,7 +160,7 @@ impl Library {
     pub fn track_by_id(&self, id: TrackId) -> Result<Track, CoreError> {
         self.conn
             .query_row(
-                "SELECT id, path, title, artist, album, genre, year, duration_ms, size_bytes, modified_epoch FROM tracks WHERE id = ?1",
+                "SELECT id, path, title, artist, album, genre, year, duration_ms, size_bytes, modified_epoch, artwork FROM tracks WHERE id = ?1",
                 params![id.0 as i64],
                 row_to_track,
             )
@@ -146,7 +173,7 @@ impl Library {
     pub fn all_tracks(&self) -> Result<Vec<Track>, CoreError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, path, title, artist, album, genre, year, duration_ms, size_bytes, modified_epoch FROM tracks ORDER BY id")
+            .prepare("SELECT id, path, title, artist, album, genre, year, duration_ms, size_bytes, modified_epoch, artwork FROM tracks ORDER BY id")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let rows = stmt
             .query_map([], row_to_track)
@@ -295,6 +322,7 @@ fn row_to_track(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         duration_ms: r.get::<_, i64>(7)? as u64,
         size_bytes: r.get::<_, i64>(8)? as u64,
         modified_epoch: r.get(9)?,
+        artwork: r.get(10)?,
     })
 }
 
@@ -333,6 +361,14 @@ fn now_epoch() -> i64 {
 mod tests {
     use super::*;
 
+    /// Fresh scratch dir under the platform temp dir, unique per test.
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("moodwave-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
     fn sample_track(path: &str) -> Track {
         Track {
             id: TrackId(0),
@@ -345,6 +381,7 @@ mod tests {
             duration_ms: 183_000,
             size_bytes: 4_000_000,
             modified_epoch: 1_000_000,
+            artwork: None,
         }
     }
 
@@ -428,6 +465,46 @@ mod tests {
     }
 
     #[test]
+    fn delete_track_removes_row_and_cascades() {
+        let mut lib = Library::open_in_memory().unwrap();
+        let keep = lib.upsert_track(&sample_track("/m/keep.mp3")).unwrap();
+        let gone = lib.upsert_track(&sample_track("/m/gone.mp3")).unwrap();
+        let fv = FeatureVector {
+            algorithm_version: "0.1.0".into(),
+            feature_vector_version: 1,
+            values: vec![0.5],
+        };
+        lib.store_analysis(gone, &fv).unwrap();
+        let axes = ToneAxes {
+            scores: [0.5; 12],
+            weights_version: "w1".into(),
+        };
+        let channels = ChannelScores {
+            scores: [1.0; 13],
+            weights_version: "w1".into(),
+        };
+        lib.store_classification(gone, &axes, &channels).unwrap();
+
+        // Existing id → deleted, analysis + classification cascade away.
+        assert!(lib.delete_track(gone).unwrap());
+        assert_eq!(lib.track_by_path("/m/gone.mp3").unwrap(), None);
+        assert!(matches!(
+            lib.analysis_for(gone),
+            Err(CoreError::AnalysisMissing(_))
+        ));
+        assert!(lib.classification_for(gone).is_err());
+
+        // Deleting again (or an unknown id) is a no-op, not an error.
+        assert!(!lib.delete_track(gone).unwrap());
+        assert!(!lib.delete_track(TrackId(u64::MAX)).unwrap());
+
+        // Sibling rows survive untouched.
+        assert_eq!(lib.all_tracks().unwrap().len(), 1);
+        assert!(lib.track_by_path("/m/keep.mp3").is_ok());
+        let _ = keep;
+    }
+
+    #[test]
     fn classification_roundtrip() {
         let mut lib = Library::open_in_memory().unwrap();
         let id = lib.upsert_track(&sample_track("/m/e.mp3")).unwrap();
@@ -443,6 +520,108 @@ mod tests {
         let (a, c) = lib.classification_for(id).unwrap();
         assert_eq!(a, axes);
         assert_eq!(c, channels);
+    }
+    /// ID3v2.3 tag carrying a single APIC frame (front cover) with `data`.
+    /// The bytes are opaque to lofty (it stores them verbatim), so the test
+    /// need not embed a decodable image.
+    fn id3v23_with_apic(data: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(0u8); // text encoding: latin1
+        body.extend_from_slice(b"image/png");
+        body.push(0); // NUL-terminated mime
+        body.push(3u8); // picture type: cover (front)
+        body.push(0); // empty, NUL-terminated description
+        body.extend_from_slice(data);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ID3");
+        out.extend_from_slice(&[3, 0, 0]); // version 2.3, no flags
+        let frame = 4 + 4 + 2 + body.len(); // name + size + flags + body
+                                            // Synchsafe tag size.
+        out.push((frame >> 21) as u8);
+        out.push(((frame >> 14) & 0x7f) as u8);
+        out.push(((frame >> 7) & 0x7f) as u8);
+        out.push((frame & 0x7f) as u8);
+        out.extend_from_slice(b"APIC");
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&[0, 0]); // frame flags
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn artwork_roundtrips_and_is_replaced() {
+        let mut lib = Library::open_in_memory().unwrap();
+        let mut t = sample_track("/m/art.mp3");
+        t.artwork = Some(vec![9, 8, 7]);
+        let id = lib.upsert_track(&t).unwrap();
+        assert_eq!(lib.track_by_id(id).unwrap().artwork, Some(vec![9, 8, 7]));
+        // A rescan of a file that lost its embedded art clears the column.
+        t.artwork = None;
+        lib.upsert_track(&t).unwrap();
+        assert_eq!(lib.track_by_id(id).unwrap().artwork, None);
+    }
+
+    #[test]
+    fn scan_extracts_embedded_artwork() {
+        let dir = scratch_dir("artwork");
+        let src = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/formats/tone.mp3"
+        );
+        let mp3 = std::fs::read(src).expect("read tone.mp3 fixture");
+        let art: &[u8] = b"\x89PNG-fake-art-bytes";
+        let mut tagged = id3v23_with_apic(art);
+        tagged.extend_from_slice(&mp3);
+        let path = dir.join("art.mp3");
+        std::fs::write(&path, tagged).expect("write tagged mp3");
+
+        let mut lib = Library::open_in_memory().unwrap();
+        crate::scan::scan_directory(&mut lib, &dir).unwrap();
+        let track = lib.track_by_path(path.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(track.artwork.as_deref(), Some(art));
+
+        // A second scan of the same file keeps the art (unchanged path).
+        crate::scan::scan_directory(&mut lib, &dir).unwrap();
+        let track = lib.track_by_path(path.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(track.artwork.as_deref(), Some(art));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v1_database_migrates_additively() {
+        let dir = scratch_dir("migrate");
+        let path = dir.join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tracks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT, artist TEXT, album TEXT, genre TEXT, year INTEGER,
+                    duration_ms INTEGER NOT NULL, size_bytes INTEGER NOT NULL,
+                    modified_epoch INTEGER NOT NULL
+                );
+                INSERT INTO tracks (path, duration_ms, size_bytes, modified_epoch)
+                VALUES ('/m/old.mp3', 1, 1, 1);
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let lib = Library::open(&path).unwrap();
+        let t = lib.track_by_path("/m/old.mp3").unwrap().unwrap();
+        assert_eq!(t.artwork, None);
+        assert_eq!(t.path, "/m/old.mp3");
+        // The migrated schema is writable: art lands via a normal upsert.
+        drop(lib);
+        let mut lib = Library::open(&path).unwrap();
+        let mut t = lib.track_by_path("/m/old.mp3").unwrap().unwrap();
+        t.artwork = Some(vec![1, 2, 3]);
+        lib.upsert_track(&t).unwrap();
+        assert_eq!(
+            lib.track_by_path("/m/old.mp3").unwrap().unwrap().artwork,
+            Some(vec![1, 2, 3])
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
@@ -463,6 +642,7 @@ mod extra_tests {
             duration_ms: 1000,
             size_bytes: 10,
             modified_epoch: 1,
+            artwork: None,
         }
     }
 
