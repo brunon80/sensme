@@ -1,0 +1,115 @@
+# Windows installer releases (product-owner request 2026-12-21): every push
+# produces a downloadable setup .exe on the GitHub Releases page, with the
+# dev and main channels kept distinct:
+#
+#   dev  → PRE-release. Unique per-push tag `v<ver>-dev.<run>`, asset
+#          `Moodwave-<ver>-dev.<run>-Setup.exe`, installer version
+#          `<ver>.<run>` (so dev and main installs are tellable apart).
+#   main → FULL release, rolling: tag `v<ver>`, updated in place on each
+#          main push, asset `Moodwave-<ver>-Setup.exe`.
+#
+# ci.yml runs the full fmt/clippy/test matrix on the same pushes; this
+# workflow only builds, packages and publishes, plus two fast inline gates
+# (shell tests + frozen-engine integrity).
+name: Release
+
+on:
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-installer:
+    name: Windows installer (MSVC + Inno Setup 6)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Toolchain pinned by rust-toolchain.toml (AGENTS.md §3).
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Inno Setup 6
+        run: choco install innosetup --no-progress -y
+
+      - name: Test (shell + frozen-engine integrity)
+        run: |
+          cargo test -p sensme-poc
+          cargo test --manifest-path crates/sensme-orig/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --release -p sensme-poc
+
+      - name: Resolve channel and version
+        id: meta
+        shell: bash
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/macroquad/Cargo.toml | head -1)
+          if [ -z "$ver" ]; then
+            echo "::error::no package version in apps/macroquad/Cargo.toml"
+            exit 1
+          fi
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo "channel=main" >> "$GITHUB_OUTPUT"
+            echo "version=$ver" >> "$GITHUB_OUTPUT"
+          else
+            # dev (and manual dispatches off dev): build-numbered version.
+            echo "channel=dev" >> "$GITHUB_OUTPUT"
+            echo "version=$ver.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compile installer (Inno Setup)
+        shell: pwsh
+        env:
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$env:VERSION" "apps\macroquad\installer\moodwave.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $built = "apps\macroquad\installer\dist\Moodwave-$env:VERSION-Setup.exe"
+          if ($env:CHANNEL -eq "dev") {
+            # "Moodwave-0.1.0.42-Setup.exe" -> "Moodwave-0.1.0-dev.42-Setup.exe"
+            $base = ($env:VERSION -split '\.')[0..2] -join '.'
+            Rename-Item $built "Moodwave-$base-dev.$env:GITHUB_RUN_NUMBER-Setup.exe"
+          }
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ver = $env:VERSION
+          $base = ($ver -split '\.')[0..2] -join '.'
+          $run = $env:GITHUB_RUN_NUMBER
+          $sha = (git rev-parse --short HEAD).Trim()
+          $asset = (Get-ChildItem "apps\macroquad\installer\dist\*-Setup.exe" | Select-Object -First 1).FullName
+          if (-not $asset) { Write-Error "no installer asset found"; exit 1 }
+          if ($env:CHANNEL -eq "main") {
+            $tag = "v$base"           # rolling: one full release per version
+            $title = "Moodwave $tag (main)"
+          } else {
+            $tag = "v$base-dev.$run"  # immutable per-push pre-release
+            $title = "Moodwave $tag (dev pre-release)"
+          }
+          $notes = "**$($env:CHANNEL)** channel — build #$run of commit $sha.`n`nWindows x64 installer (MSVC + Inno Setup 6). Run the setup .exe: the wizard asks whether to create a desktop shortcut (the Moodwave mark is embedded in both the shortcut and the exe). Uninstall via *Apps & Features -> Moodwave*."
+          $null = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            # Rolling release (main): update in place, replace the asset.
+            gh release edit $tag --title $title --notes $notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release upload $tag $asset --clobber
+          } else {
+            $gargs = @('release', 'create', $tag, $asset, '--title', $title, '--notes', $notes, '--target', $env:GITHUB_SHA)
+            if ($env:CHANNEL -eq 'dev') { $gargs += '--prerelease' }
+            gh @gargs
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Published: $tag -> $asset"
