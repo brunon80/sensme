@@ -85,7 +85,7 @@ resources — not persistent uncompressed buffers.
 | R1 | `baked_rgba` keeps **all 16** channel backdrops as CPU-side RGBA at up to 4× window resolution, permanently | `render.rs:53` (field), `:2011` (`bake_channel_assets` fills all 16), `:1982-1985` (the "~133 MB" cap comment) | **133.7 MB resident** at fullscreen bucket 4; 8.4 MB at bucket 1 |
 | R2 | `cover_cache` never evicts; `decode_cover` decodes at **source resolution** (cards draw at ~200 px logical) | `render.rs:57`, `:431` (`cover_for`), `:2080` (`decode_cover`) | **+322 MB** after drawing 600 covers [N-probe]; unbounded for the whole session |
 | R3 | Artwork held in **two copies**: `LibrarySnapshot` + `QueueEntry` clone per queue rebuild | `appcore/model.rs:35,73,86`; `appcore/engine.rs:256` (snapshot clone); `appcore/mod.rs:300` (queue build) | **+1 full library artwork copy** (21.45 MB @ 600 tracks; scales linearly — 100–300 MB per 1000 tracks with 50–300 KB covers) |
-| R4 | Channel-switch crossfade CPU-blends a **fresh full-size buffer every frame** (320 ms ≈ 19 frames) and re-uploads it | `main.rs:573-582` (`update_backdrop`), `render.rs:305-320` (`set_backdrop_mix`), `:2409` (`blend_rgba`) | **~2.5 GB allocation churn per channel switch** at bucket 4 (19 × 134 MB blend + 134 MB upload) |
+| R4 | Channel-switch crossfade CPU-blends a **fresh full-size buffer every frame** (320 ms ≈ 19 frames) and re-uploads it | `main.rs:573-582` (`update_backdrop`), `render.rs:305-320` (`set_backdrop_mix`), `:2409` (`blend_rgba`) | **~318 MB allocation churn per channel switch** at bucket 4 (19 frames × (8.36 MB blend + 8.36 MB upload)). *Corrected 2026-12-21 during implementation: the original "~2.5 GB" figure counted all 16 baked entries per frame; `blend_rgba` allocates one entry (8.36 MB) — see §9.* |
 | R5 | RSS ratchet: freed memory is not returned; Task Manager shows peak, not current | measured [N-probe]: 49.5 MB residual after dropping all library data; [N-app]: monotonic growth 445,456 → 445,524 kB | amplifies R2/R4; peak-driven |
 
 Secondary findings (not primary drivers):
@@ -210,6 +210,13 @@ memory; 6 is CPU throughput. **Sequencing rationale in §6.**
 
 ## 5. Acceptance criteria (measured, not asserted)
 
+> **Note (2026-12-21):** the absolute RSS targets below were set before the
+> shell baseline was decomposed — the WSLg/llvmpipe stack alone costs ~182 MB
+> (small window), so "≤150 MB fullscreen-empty" was never attainable on this
+> host regardless of these fixes. The authoritative measured results are in
+> **§9**; the structural bounds (bounded covers, ≤2 live bakes, O(screen)
+> artwork, zero fade allocations) are the platform-independent guarantees.
+
 | Metric | Current (tagged) | Target | Verification |
 |---|---|---|---|
 | RSS, fullscreen, empty library [N-app] | 402.6 MB | **≤ 150 MB** | WSLg run + `/proc/<pid>/status` sample |
@@ -267,3 +274,109 @@ tests green at every commit).
   allocator swap (non-goal) would require a `TECHNICAL_DECISIONS.md` flag.
 - **One core, many shells:** item 1's new queries live in
   `moodwave-core` (shared), not duplicated in the shell.
+
+---
+
+## 9. Results (2026-12-21 — all items implemented, merged, verified)
+
+All five items landed on `dev` (8085c87..5589db4), implemented by parallel
+agents in isolated worktrees, merged sequentially with re-verification:
+
+| Commit | Item |
+|---|---|
+| `f5bc8f7` + `7e92e98` | 1 — metadata-only snapshot + artwork-on-demand + N+1 fix |
+| `44240b6` | 3 — cover LRU (cap 48) + 768 px decode downscale |
+| `9b969f0` | 5 — half-res reflection RT (scale ≥2) + `MAX_RT_SCALE` 8→6 |
+| `fdd87db` | 6 — per-frame text-measurement cache |
+| `a09999a` + `940000a` + `5589db4` | 2+4 — lazy backdrop bake (≤2 live) + GPU crossfade + tile cap 4× |
+
+### 9.1 Measured RSS (WSLg/llvmpipe, fullscreen 1906×1080, bucket 4)
+
+| Scenario | Before | After | Δ |
+|---|---|---|---|
+| Empty library | 402.6 MB | **299.0 MB** | **−103.6 MB (−26%)** |
+| + 6-track seed library | 445.5 MB | **300.7 MB** | **−144.8 MB (−33%)** |
+| Library steady-state addition | +43 MB (ratcheted) | **+1.7 MB** | snapshot metadata-only; artwork on demand; covers bounded |
+
+The residual ~299 MB is the shell baseline on llvmpipe (macroquad + software
+GL + X11 + fonts + tokio + rodio + SQLite + ≤2 backdrop crops + tiles + RTs).
+Windows hardware-GL numbers will differ; every structural bound below is
+platform-independent.
+
+### 9.2 Structural bounds (the platform-independent wins)
+
+| Quantity | Before | After |
+|---|---|---|
+| Backdrop CPU residency (bucket 4) | 133.7 MB (all 16) | **≤16.7 MB (≤2 live crops)** |
+| Tile GPU textures (bucket 4) | 25.0 MB | **6.26 MB** (cap 4×) |
+| Cover retention while browsing | unbounded (+322 MB / 600 draws measured) | **≤48 entries; ≤113 MB worst case (768²), ~67 MB realistic** |
+| Artwork residency | 2 full library copies | **on demand, O(on-screen cards)** |
+| Crossfade churn per channel switch | ~318 MB alloc+upload (corrected R4) | **0 allocations, 0 uploads** (GPU mix; textures baked once at fade start) |
+| Snapshot republish queries | N+1 (1 per track) | **2** (metadata + classifications) |
+| Scene-RT cap / reflection RT | 8× / 1:1 always | **6× cap; reflection half-res from scale 2** (baseline shots untouched) |
+| Text measurement | every frame | **memoized** (static vocabulary, ≤~60 entries/raster) |
+
+Eviction frees VRAM promptly: traced `Texture2D` drop → macroquad per-frame
+`garbage_collect` → `glDeleteTextures` (macroquad 0.4.16 / miniquad 0.4.11).
+
+### 9.3 Verification
+
+- **Tests:** 144 sensme-poc + all engine suites green on the combined tree
+  (workspace `cargo test` at every merge point).
+- **Fidelity:** 18/18 frozen baselines byte-identical on the final combined
+  tree (release build). The `np_pending` byte-flap (0-px, encoder-level,
+  pre-existing on dev HEAD) did not trigger in the final run.
+- **Crossfade states (new `xfade25/50/75` gate states):** no frozen state
+  exercises a fade; vs the old CPU-blend output the GPU mix differs by
+  **±1 LSB, one-sided (+1), 28–40% of water-region px**. Mechanism: the CPU
+  blend rounded to u8 per texel *before* the water math sampled it; the GPU
+  mix blends two u8 textures in f32 and quantizes once at the RT write —
+  matching the web shell's `globalAlpha` crossfade (`ui/scene.ts`, also f32,
+  no pre-rounding). In-shader pre-quantization was implemented and measured
+  *worse* (45% px, max Δ2 — llvmpipe rounding doesn't compose that way) and
+  reverted. Accepted as the reference-faithful behaviour (AGENTS §5/§6: the
+  web shell is the visual reference).
+- **Two water materials** (baseline program untouched for non-fade frames,
+  crossfade program only while `fade_mix > 0`): required because any
+  structural edit to the water fragment program shifts ~0.3% of water px by
+  +1 LSB on llvmpipe (measured codegen artifact; `mix(a,b,0)==a` verified
+  exact). Non-fade frames therefore stay byte-identical to the baselines.
+- **Bench (item 6):** median frame time unchanged (3.60 → 3.61 ms on
+  llvmpipe) — the saved work is ~5 µs-scale `measure_text` calls/frame,
+  below the software-GL noise floor. Re-verify on Windows hardware GL, where
+  rasterization is faster and measurement's relative share larger.
+
+### 9.4 Deviations from the plan (disclosed, accepted)
+
+1. **Item 4 lazy-tiles dropped (cap only).** Traced: shot/bench mode boots
+   onto the channel grid (tiles needed at startup); live mode boots onto the
+   Boot screen but the grid is one keypress away and the sync draw path
+   cannot await an async bake. The memory win (resolution cap) is delivered;
+   the startup-hitch win is not.
+2. **Daytime fade source fixed:** the old CPU fade blended the `bg/day.jpg`
+   crop while the visible texture was `bg_day.png`; the crossfade now uses
+   `bg_day.png` — consistent with what is on screen.
+3. **Scan pipeline deferred** (plan §6 conditional — scan wall-time not
+   establishable on this host). Design sketch on record: producer thread
+   (file I/O + symphonia decode → bounded PCM) → depth-1–2 channel → worker
+   (features → frozen classify → persist); determinism preserved (the engine
+   is a pure function of its input PCM; pipelining changes scheduling only);
+   cost ≈ +16 MB (2 PCMs in flight, bounded).
+4. **R4 churn figure corrected 16×** (2.5 GB → ~318 MB/transition) — see §3.
+5. **Text-cache key includes logical `size`** beyond the spec's
+   (label, font, raster): `raster_px` clamps at 32, so raster alone would
+   alias caption/small/body type at rt_scale 1 (correctness refinement,
+   unit-tested).
+
+### 9.5 Follow-ups (not in scope, recorded)
+
+- Re-run the RSS scoreboard on the Windows target (hardware GL) — the
+  structural bounds hold, absolute numbers will move.
+- Scan pipeline if large-library scan wall-time proves to be a pain point
+  (§9.4.3 design).
+- Probe harnesses (`/tmp/opencode/memprobe`, `/tmp/opencode/webmem/probe.mjs`)
+  are ephemeral — relocate under `apps/macroquad/tools/` if they should be
+  kept; note `memprobe` replicates the *pre-item-1* data path and needs a
+  refresh to probe the new on-demand artwork flow.
+- The `np_pending` byte-level PNG flap (pre-existing, encoder-level) is worth
+  a separate look if byte-exact CI gates become strict.
