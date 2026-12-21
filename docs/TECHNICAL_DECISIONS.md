@@ -31,7 +31,9 @@ Consequences: No APE/WavPack/Monkey's Audio initially; codec gaps added via
 optional features or later ADR.
 
 ## ADR-003 — rustfft + fundsp + rubato for DSP
-Status: accepted — 2026-11-25
+Status: superseded by ADR-021 — 2026-12-21 (originally accepted 2026-11-25;
+the v1 DSP stack was removed with the v1 classifier — decode is now the only
+`moodwave-audio` responsibility)
 
 Decision: rustfft 6.x as FFT backbone; fundsp 0.23 for filters/windows/DSP
 utilities; rubato 5.x for resampling.
@@ -43,7 +45,8 @@ Consequences: Analysis fixed at f32; SIMD hand-optimization deferred until
 profiling demands it.
 
 ## ADR-004 — In-house tempo/beat tracking
-Status: accepted — 2026-11-25
+Status: superseded by ADR-021 — 2026-12-21 (originally accepted 2026-11-25;
+beat/tempo features belonged to the removed v1 pipeline)
 
 Decision: Implement spectral-flux onset detection + dynamic-programming beat
 tracking (Ellis 2007 style) in `moodwave-audio`.
@@ -119,7 +122,8 @@ generated files live in `contracts/generated/` and are never hand-edited.
 Rationale: Single source of truth for data models across all shells.
 
 ## ADR-011 — Two-stage classification: features → 12 tone axes → channels
-Status: accepted — 2026-11-25
+Status: superseded by ADR-021 — 2026-12-21 (originally accepted 2026-11-25;
+the frozen PSP engine assigns channels directly — no tone-axis stage)
 
 Decision: Continuous scores on 12 perceptual tone axes (working set:
 Energetic, Excited, Groovy, Danceable, Sensual, Sweet, Bittersweet, Mellow,
@@ -173,7 +177,9 @@ Consequences: Three implementations of each screen; mitigated by the shared
 fidelity checklist and visual regression suite.
 
 ## ADR-015 — Analysis at 22 050 Hz mono
-Status: accepted — 2026-11-25
+Status: superseded by ADR-021 — 2026-12-21 (originally accepted 2026-11-25;
+the frozen engine consumes original-rate interleaved i16 PCM and resamples
+internally — no host-side downmix/resample)
 
 Decision: Decode → mono → resample to 22.05 kHz before feature extraction.
 
@@ -338,3 +344,64 @@ fixtures unaffected (algorithm/weights version strings unchanged — no
 analysis semantics changed, so no version bump per §2). Trademark
 clearance (USPTO/EUIPO/TMDN) and domain/store handles remain a
 pre-distribution checklist item (`docs/branding/BRANDING_PROPOSAL.md`).
+
+## ADR-021 — Frozen PSP engine is the canonical classifier
+Status: accepted — 2026-12-21 (integration Phases 15–22, `docs/integration/`;
+decision record: `PHASE16_IMPLEMENTATION_DECISIONS.md`)
+
+Decision: Vendor the reverse-engineered PSP SensMe Channels analysis engine
+(clean-room Rust reconstruction, frozen Phase 14 release) into
+`crates/sensme-orig/` as the **only** classifier, wrapped by the maintained
+adapter crate `moodwave-psp-orig`. The legacy v1 pipeline (in-house feature
+extraction → 12 tone axes → hand-tuned channel scoring) is removed:
+`moodwave-classify`, `moodwave-bench`, `moodwave-psp`, and the v1 DSP modules
+in `moodwave-audio` (commit `8cce13a`).
+
+Key rules (all settled in the Phase 16–22 record, summarized here):
+
+1. **Byte-pinned vendoring.** The five production-inventory files are
+   byte-identical to the Phase 14 release, re-hashed by
+   `crates/sensme-orig/tests/integrity.rs`; the crate is excluded from the
+   Cargo workspace (lint policy) and never reformatted or edited. A new
+   engine release means a new vendored snapshot + fingerprint bump, never
+   in-place mutation (extends ADR-012).
+2. **New PCM contract.** Decode feeds the engine interleaved i16 PCM at the
+   file's **original** rate/channels — no downmix, no host-side resample
+   (supersedes ADR-015). Rate gate {22 050, 32 000, 44 100, 48 000} Hz;
+   outside → typed `UnsupportedRate`. Full 1024-word Q14 chunks; partial
+   trailing chunk dropped (native parity — never padded); sub-chunk tracks →
+   typed `TooShort`.
+3. **Direct channel assignment.** The engine's channel mask maps to the 13
+   binary channel memberships (supersedes ADR-011's tone-axis stage).
+4. **Versioned fingerprint.** Records carry
+   `psp-orig-0.1.0-frozen|f32i16-1|loud<loudness-version>|win-<window-version>`
+   (the analysis-window offset policy, Phase 20 GAP-2b, is part of it).
+   Shells compare fingerprints and reprocess stale libraries automatically
+   (ADR-012 kept, mechanism updated).
+5. **Determinism gate updated.** The frozen classifier is pure integer
+   arithmetic — deterministic by construction; the ±1e-4 golden-vector gate
+   (and its wasm32 CI job) was removed with the v1 classifier. CI now
+   enforces decode + PCM-conversion determinism on aarch64 (qemu-user).
+6. **Bench retirement.** `moodwave bench`/`tune` and the tone-axis weights
+   are gone; `bench/datasets/` + `docs/BENCH_FINDINGS.md` remain as
+   historical directional evidence only.
+
+Supersedes: ADR-003, ADR-004, ADR-011, ADR-015. Amends: ADR-012 (fingerprint
+mechanism), ADR-016 (golden-vector wasm gate removed; IndexedDB v2 carries
+the fingerprint). Does not touch: ADR-001 (one core), ADR-002 (symphonia),
+ADR-005 (lofty), ADR-006 (SQLite), ADR-009/010 (wasm/ts-rs), ADR-017/018/019
+(playback, normalizer, enrichment), ADR-020 (branding).
+
+Rationale: The reconstructed engine reproduces the original application's
+channel assignments (validated against PSP captures in the reconstruction
+repo), removing the weakest link of the v1 design — hand-tuned weights
+benchmarked only against synthetic intent labels. One engine, one contract,
+identical results in every shell; the reconstruction repo's golden vectors
+and capture fingerprints stay the engine's regression oracle (L1, in that
+repo).
+
+Consequences: All shells reprocess libraries on fingerprint change (additive
+migrations, no data loss); CLI surface reduced to `psp-analyze | scan |
+export`; the native Rust app (separate repo) vendors the same crates
+verbatim; future engine improvements arrive only as new frozen releases;
+`docs/BENCHMARK_FORMAT.md` is frozen as a historical format spec.

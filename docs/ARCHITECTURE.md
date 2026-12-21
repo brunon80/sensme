@@ -1,163 +1,228 @@
 # Moodwave Architecture
 
-Status: approved (Phase 1). Changes to anything marked **Decision** require a new ADR in `docs/TECHNICAL_DECISIONS.md`.
+Status: updated 2026-12-21 to describe the built MVP — the frozen PSP engine
+integration (Phases 15–22, `docs/integration/`), the web shell, and the native
+Rust app workstream. Changes to anything marked **Decision** require a new
+ADR in `docs/TECHNICAL_DECISIONS.md`.
+
+> History note: this document originally described a v1 pipeline (in-house
+> feature extraction → 12 tone axes → channel scoring, 22.05 kHz mono). That
+> pipeline was built, benchmarked, and then **replaced** by the reverse-
+> engineered frozen PSP engine (ADR-021). The retired design survives in git
+> history and in `docs/BENCH_FINDINGS.md`; sections below describe the
+> current, shipped architecture.
 
 ## 1. System overview
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│  Shells: Tauri (Win/Linux/macOS) · React Native (iOS/And)   │
-│          React web (secondary)                              │
-│  All UI logic thin; all domain logic in core                │
-├─────────────────────────────────────────────────────────────┤
-│  moodwave-ffi (UniFFI)  │  Tauri commands  │  WASM bindings   │
-├─────────────────────────────────────────────────────────────┤
-│                    moodwave-core (Rust)                       │
-│  ├─ library:     scanning, tagging, SQLite persistence      │
-│  ├─ audioio:     decode (symphonia), resample, normalize    │
-│  ├─ analysis:    feature extraction pipeline (versioned)    │
-│  ├─ classifier:  tone axes + channel scoring (pluggable)    │
-│  ├─ bench:       reference import, agreement metrics        │
-│  └─ contract:    serde + ts-rs shared data models           │
-├─────────────────────────────────────────────────────────────┤
-│  moodwave-cli: analyze / classify / bench / tune commands     │
-└─────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│  Shells (thin; presentation + I/O only)                          │
+│  ├─ apps/web — React 18 + Three.js, core via wasm-bindgen        │
+│  │             (IndexedDB persistence, HTMLAudio playback)       │
+│  └─ native Rust app (sensme-macroquad-poc, separate repo)        │
+│      Macroquad presentation, engine linked directly,             │
+│      SQLite persistence, rodio playback, native folder picker    │
+├──────────────────────────────────────────────────────────────────┤
+│  moodwave-wasm (web)   │   appcore layer (native app)            │
+│  moodwave-ffi (UniFFI) │   moodwave-cli                          │
+├──────────────────────────────────────────────────────────────────┤
+│  moodwave-psp-orig — adapter: PCM contract, native input chain,  │
+│                      analysis-window policy, mask → channels     │
+│  moodwave-audio — decode → interleaved i16 PCM (original rate),  │
+│                   bounded-memory streaming, loudness             │
+│  moodwave-core — models, scan (lofty + artwork), SQLite (v2)     │
+├──────────────────────────────────────────────────────────────────┤
+│  sensme-orig — FROZEN reverse-engineered PSP engine (vendored,   │
+│  byte-pinned to the Phase 14 release, SHA-256 integrity-gated,   │
+│  excluded from workspace linting; never edited)                  │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
-**Decision — one Rust core, thin shells.** Desktop via Tauri 2, mobile via
-React Native + UniFFI, web via wasm-bindgen. No business logic is duplicated
-in any shell. Tauri Mobile was evaluated and rejected (RN has superior media
-and store tooling; see ADR-008).
+**Decision — one Rust core, thin shells** (ADR-001, unchanged). Two shells
+consume it today:
+
+- **Web** (`apps/web/`): the primary shipped shell. React + Three.js UI over
+  `moodwave-wasm`; library persists in IndexedDB (ADR-016); playback via
+  `HTMLAudioElement` + Media Session API (ADR-017).
+- **Native Rust app** (`sensme-macroquad-poc`, separate repo): a standalone
+  Cargo workspace that vendors the engine crates verbatim and links them
+  directly (no WASM, no browser). A typed `appcore` layer owns a worker
+  thread holding the single `Library` connection; the Macroquad UI drains
+  typed events per frame. Playback via rodio; settings/favourites persist as
+  JSON; import uses the native OS folder dialog (`rfd`).
+
+Tauri (desktop) and React Native (mobile) remain the planned shells of
+ADR-008; neither is built. The native Rust app is the de-facto desktop
+validation vehicle for the engine.
 
 ## 2. Crate map
 
 | Crate | Responsibility | Key deps |
 |---|---|---|
-| `moodwave-core` | Domain models, library scanning, SQLite persistence, config | rusqlite (bundled), lofty, serde, ts-rs |
-| `moodwave-audio` | Decode, resample, STFT, all feature extractors | symphonia, rustfft, fundsp, rubato |
-| `moodwave-classify` | Tone-axis scoring, channel mapping, weight configs | moodwave-core (models) |
-| `moodwave-bench` | Reference dataset import, agreement metrics, calibration | moodwave-core, moodwave-classify |
-| `moodwave-ffi` | UniFFI interface for Kotlin/Swift | uniffi, moodwave-core |
-| `moodwave-wasm` | wasm-bindgen surface | wasm-bindgen, moodwave-core |
-| `moodwave-cli` | CLI: `analyze`, `classify`, `bench`, `tune` | clap, all of the above |
+| `sensme-orig` | **Frozen** PSP SensMe analysis engine (clean-room Rust reconstruction of the original algorithm). Byte-identical to the Phase 14 release; `tests/integrity.rs` re-hashes the vendored files and fails on drift. Workspace-excluded: never formatted, never lint-edited. | (self-contained; `libm` declared) |
+| `moodwave-psp-orig` | Maintained adapter around the frozen engine: PCM contract + rate gate, native input chain, streaming session state, analysis-window offset policy, channel-mask → 13-channel mapping, engine version constant. | sensme-orig |
+| `moodwave-audio` | Decode (symphonia) → **interleaved i16 PCM at the file's original rate/channels** (no downmix, no resample before the engine); bounded-memory `load_pcm_streaming`; loudness measurement for the Dynamic Normalizer (ADR-018); decode-degradation reporting. | symphonia, moodwave-psp-orig (PCM contract) |
+| `moodwave-core` | Domain models (Track incl. embedded artwork, FeatureVector, Classification, ChannelScores), directory scan (lofty tags + embedded album art), SQLite persistence (schema v2: migrations, `delete_track` eviction, clear-all). | rusqlite (bundled), lofty, serde, ts-rs |
+| `moodwave-wasm` | wasm-bindgen surface: `psp_analyze_and_classify(label, bytes)`, `contract_meta()` (engine fingerprint components). | wasm-bindgen, moodwave-audio |
+| `moodwave-ffi` | UniFFI `analyze_and_classify(path)` — frozen engine only. | uniffi, moodwave-audio |
+| `moodwave-cli` | `psp-analyze`, `scan`, `export`. | clap, all of the above |
 
-Dependency direction is strictly one-way: `audio → core`, `classify → core`,
-`bench → {core, classify}`, shells → `{core, ffi, wasm}`. No cycles.
+Dependency direction is strictly one-way: `psp-orig → sensme-orig`,
+`audio → psp-orig`, `{wasm, ffi, cli} → audio + core`, shells → wasm/ffi.
+No cycles. The vendored `sensme-orig` is consumed only through
+`moodwave-psp-orig`.
+
+Retired crates (removed in the frozen-engine replacement, commit `8cce13a`):
+`moodwave-classify`, `moodwave-bench`, `moodwave-psp` (legacy FFT-512
+classifier), and the v1 tone-axis DSP modules in `moodwave-audio`
+(chroma/features/hpss/mfcc/onset/spectral).
 
 ## 3. Analysis pipeline (the heart)
 
-**Decision — two-stage model: features → 12 tone axes → channels.**
-Mirrors Sony's 12 TONE ANALYSIS concept: continuous scores on 12 perceptual
-tone axes, then a separately versioned mapping from axes to channels.
-Channels stay interpretable and weights evolve independently of features.
+**Decision (ADR-021) — the frozen PSP engine is the canonical
+classifier.** There are no hand-tuned tone axes: the original SensMe
+algorithm, reconstructed clean-room and validated against PSP captures,
+assigns tracks directly to channels. End-to-end flow (detailed in
+`docs/integration/SENSME_CLASSIFICATION_PIPELINE.md`):
 
-### Stage A — decode and normalize (moodwave-audio)
+```
+1. import (File System Access API / native folder picker)
+2. decode: symphonia → interleaved i16 PCM @ ORIGINAL rate/channels
+   (rate gate {22 050, 32 000, 44 100, 48 000} Hz; mono passed through,
+   flagged; anything else → typed UnsupportedRate error)
+3. analysis-window policy (Phase 20 GAP-2b): native seek offset (~15 s)
+   applied before classification; window start recorded per track
+4. frozen engine: full 1024-word Q14 chunks, session state + resampler
+   phase carried across chunks; partial trailing chunk dropped
+   (native parity — never padded); too-short tracks → typed TooShort
+5. channel mask → 13 binary channel memberships (DB-column-bit mapping;
+   bit fallback only when the faithful mask is empty)
+6. loudness measured on decode → Dynamic Normalizer gain (ADR-018)
+7. persist: versioned record + engine fingerprint; UI reads stored
+   classification — re-classification never re-decodes current tracks
+```
 
-1. Decode with **symphonia** (pure Rust: MP3, FLAC, OGG, M4A, WAV; SSE/AVX/NEON SIMD).
-2. Downmix to mono, resample to **22 050 Hz** (standard MIR practice; ~4× cheaper than 44.1 kHz, no perceptible loss for features) via **rubato**.
-3. Peak-normalize; compute loudness stats (RMS, dynamic range) before normalization.
-4. One shared **STFT stage** (rustfft; Hann window, 2048 frame / 512 hop at 22.05 kHz) feeds all spectral features. Never decode twice.
+Key invariants (all tested):
 
-### Stage B — feature extraction (moodwave-audio)
+- **Determinism.** The frozen classifier is pure integer arithmetic —
+  deterministic by construction on every target. Decode + PCM-conversion
+  determinism is enforced in CI (x86-64 native + aarch64 under qemu-user).
+  The legacy ±1e-4 golden-vector gate was retired with the v1 classifier.
+- **Versioning (ADR-012).** Every record carries the engine fingerprint
+  `psp-orig-0.1.0-frozen|f32i16-1|loud<loudness-version>|win-<window-version>`.
+  Web stores it in IndexedDB and reprocesses the library automatically when
+  a stored fingerprint goes stale; native shells compare against
+  `PSP_ENGINE_VERSION` and re-analyze only tracks without a current
+  classification.
+- **Bounded memory.** Analysis streams (`load_pcm_streaming`); never
+  full-library RAM (Phase 17D hardening).
+- **Honest failures.** Per-track decode/analysis failures are reported and
+  counted, never fatal and never silently swallowed; decode degradation is
+  surfaced explicitly.
 
-| Feature group | Method | Notes |
-|---|---|---|
-| BPM, tempo stability, beat strength | Spectral-flux onset detection + DP beat tracking (Ellis 2007 style) | Implemented in-house; no mature pure-Rust crate exists (ADR-004) |
-| Rhythm regularity, onset density | Onset envelope autocorrelation + inter-onset-interval stats | Feeds danceability |
-| Energy / intensity | RMS distribution, dynamic range, onset strength | |
-| Brightness | Spectral centroid, rolloff, flatness, band-energy ratios | |
-| Acousticness proxy | High-frequency energy ratio, flatness, HPSS harmonic/percussive balance | |
-| Instrumentalness / vocal proxy | Harmonic-percussive source separation; harmonic salience; spectral gaps typical of voice | v1 proxy, iterate via benchmark |
-| Valence proxy | Chroma (12-bin) → major/minor mode confidence, mode stability | v1 proxy, iterate via benchmark |
-| Timbre | MFCC (20) statistics: mean, variance, covariance diagonal | |
+## 4. Persistence
 
-All features are stored as a **versioned, normalized feature vector**
-(`feature_vector_version`) in SQLite. `f32` throughout the analysis path.
+Two store implementations, same domain model:
 
-### Stage C — tone axes (moodwave-classify, `axes` module)
-
-12 tone axes (working set, to be validated in Phase 3 benchmarking):
-Energetic, Excited, Groovy, Danceable, Sensual, Sweet, Bittersweet, Mellow,
-Dreamy, Chillout, Tough, Aggressive.
-
-Each axis is a weighted, differentiable-in-weights function of the feature
-vector. Weights live in versioned config (`weights_version`), not code.
-
-### Stage D — channels (moodwave-classify, `channels` module)
-
-Channels: Energetic, Relax, Upbeat, Mellow, Lounge, Emotional, Dance,
-Extreme, Morning, Daytime, Evening, Night, Midnight.
-
-- Mood channels score from tone-axis profiles (multidimensional scoring —
-  **never BPM thresholds alone**).
-- Time-of-day channels combine tone axes with a time component (local clock
-  at playback/selection time; e.g. Morning favors calm + bright + moderate
-  energy, Midnight favors low energy + dark timbre).
-- A track gets a score per channel; assignment is top-N by score with a
-  minimum-score floor. Scores are exposed to the UI (channel strength
-  visualization).
-
-## 4. Persistence (moodwave-core)
-
-SQLite (rusqlite, bundled). Core schema (evolves via migrations):
-
-- `tracks` — path, mtime, size, tags (title/artist/album/genre/year, from lofty), artwork ref
-- `analyses` — track_id, `algorithm_version`, `feature_vector_version`, feature vector (BLOB, serde), timing stats
-- `classifications` — track_id, `weights_version`, per-axis scores, per-channel scores
-- `channels` — static channel definitions + user blocklist
-- `bench_labels` — imported reference labels (Sony-era exports, manual labels)
+- **SQLite** (`moodwave-core`, rusqlite bundled) — CLI + native app.
+  Schema v2 (additive migration from v1): `tracks` (tags, timing,
+  `artwork BLOB` — embedded album art stored verbatim, NULL = none),
+  `analyses` (versioned feature vector BLOB), `classifications`
+  (channel scores + `weights_version` = engine fingerprint), cascade
+  deletes. `delete_track` supports the native app's location-reference
+  contract: a track whose file is missing at playback time is evicted
+  (row + cascaded analysis/classification), and the queue continues with
+  the next track.
+- **IndexedDB** (web shell, ADR-016) — records carry tags, feature vector,
+  classification, loudness/normalizer gain, decode report, analysis-window
+  start, MusicBrainz enrichment fields (ADR-019), favourite/blocked flags,
+  and embedded artwork; audio bytes live in a separate store. Version v2
+  carries the engine fingerprint for automatic library reprocessing.
 
 **Decision — re-classify never re-decodes.** Classification reads stored
-feature vectors only. This makes the calibration loop (Phase 3) instant.
+vectors/masks only; only engine-version changes trigger re-analysis.
 
-## 5. Cross-platform strategy
+## 5. Shells and cross-platform strategy
 
-- **Parity by construction:** pure-Rust core, no C deps in the analysis path,
-  f32 determinism, golden feature vectors in `fixtures/` compared with
-  tolerance ±1e-4 on x86-64 and aarch64 in CI.
-- **Desktop:** Tauri 2; core called directly (Rust in-process); playback via rodio/cpal.
-- **Mobile:** React Native; core exposed via UniFFI (Kotlin/Swift bindings);
-  playback via platform players (ExoPlayer/AVPlayer) — analysis never touches the playback path.
-  File access via SAF (Android) / security-scoped URLs (iOS), abstracted behind a `LibrarySource` trait in the shell layer.
-- **Web:** core → WASM; decode via symphonia in WASM; File System Access API for library.
-- **Analysis on mobile:** background worker, resumable queue, 22.05 kHz mono streaming decode (never full-file RAM).
+- **Parity by construction:** pure-Rust engine, f32/int determinism, CI
+  decode/PCM parity across x86-64 + aarch64.
+- **Web:** core → WASM (`wasm-pack`, package committed under
+  `crates/moodwave-wasm/pkg`); decode in WASM; File System Access API for
+  import; HTMLAudio playback + Media Session; installable PWA; mobile
+  landscape-locked touch adaptation (UI_SPEC §9).
+- **Native Rust app (separate repo):** engine linked directly; one worker
+  thread owns the `Library` connection (rusqlite is `Send` but not `Sync`);
+  playback via rodio (WASAPI on Windows, ALSA/PulseAudio on Linux, honest
+  "built without audio support" when disabled); native folder dialog via
+  `rfd` (Windows IFileDialog / macOS NSOpenPanel / Linux XDG portal with
+  zenity fallback) on its own thread with a tokio runtime; **location-
+  reference library** — the picked folder path is persisted and audio is
+  loaded on demand, never copied (eviction handles missing files).
+- **Planned (not built):** Tauri 2 desktop reuse of the React UI, React
+  Native mobile via UniFFI (ADR-008); mobile platform players behind a
+  shell-level `Player` interface.
 
 ## 6. UI fidelity layer
 
-**Decision — shared tokens, not shared components.** Tauri React, RN, and web
-implement the same `docs/UI_SPEC.md` (PSP reference spec) independently,
-consuming identical values from `contracts/design-tokens/` (palette, type
-scale, spacing grid, easing + durations measured from PSP recordings).
-Component abstraction across Tauri/RN was rejected as premature.
+**Decision — shared tokens, not shared components** (ADR-013, ADR-014,
+unchanged). Web and the native app implement the same `docs/UI_SPEC.md`
+(PSP reference spec) independently, consuming identical values from
+`contracts/design-tokens/` (the native app reads a read-only copy at
+`reference/tokens.json`). No modern-player drift; input is adapted per
+platform, never redesigned (AGENTS.md §6).
 
-Fidelity gate per screen: layout, color, typography, icons, animation timing,
-behavior — reviewed against `docs/UI_REFERENCES/`. See AGENTS.md §6.
+Web rendering highlights (all post-4d fidelity passes): channel-selection
+globe grid, now-playing card stack in Three.js (DOM fallback), water-surface
+reflection scene tuned against PSP footage, marquee metadata scroll,
+backdrop photos per channel, boot/empty/update states.
 
-IP: clean-room asset reimplementation only; provenance log mandatory. ADR-013.
+Fidelity gate per screen: layout, color, typography, icons, animation
+timing, behavior — reviewed against `docs/UI_REFERENCES/`. The native app
+additionally freezes pixel baselines (`shots/`) and runs native input probes
+on both platforms. IP: clean-room assets only; provenance log mandatory.
 
 ## 7. Data flow (happy path)
 
 ```
-scan → tags (lofty) → decode+features (moodwave-audio, versioned) → SQLite
-     → axes+channels (moodwave-classify, versioned weights) → SQLite
-     → UI channel list → artwork browsing → playback (shell player)
+pick folder / import
+  → scan (lofty tags + embedded artwork; dedupe by path+mtime+size)
+  → per pending track: decode → i16 PCM → window offset → frozen engine
+      → 13-channel mask → store (SQLite / IndexedDB) with fingerprint
+  → channel queues built from stored classifications
+  → playback (HTMLAudio / rodio) with Dynamic Normalizer gain
+  → missing file at play time → evict track → continue with next
 ```
 
 ## 8. Testing strategy
 
-- Unit tests per extractor with synthetic signals (sine, chirp, click trains with known BPM).
-- Golden feature vectors on real fixture audio (CC-licensed tracks) per platform target.
-- Classifier snapshot tests: fixed vectors → axis/channel scores.
-- Bench reports as regression evidence for classifier changes.
-- UI: visual regression screenshots vs. spec; animation timing via test hooks.
+- **Integrity gate:** `crates/sensme-orig/tests/integrity.rs` re-hashes the
+  vendored engine files against the Phase 14 pins; the crate is
+  workspace-excluded so `cargo fmt`/`clippy` never touch it; its tests run
+  explicitly in CI (`cargo test --manifest-path crates/sensme-orig/Cargo.toml`).
+- **Engine parity:** `moodwave-psp-orig` suite (28 tests) covers the
+  adapter across sample rates, chunking, tail handling, mask mapping, and
+  the window-offset policy; `moodwave-audio` covers decode of every format
+  fixture, streaming parity, bounded memory, and degraded-decode reporting.
+- **Cross-arch determinism:** `moodwave-audio` suite executed on aarch64
+  under qemu-user in CI (decode + pinned f32→i16 vectors).
+- **Core:** schema migration + eviction + scan tests (in-memory SQLite).
+- **Web:** Playwright behavior gates per feature (`apps/web/scripts/*.mjs`:
+  four-channel loop in Chromium+Firefox, media session, mobile, normalizer,
+  marquee, grid, mouse, metadata, migration) and frozen capture baselines
+  (`baseline/`).
+- **Native app:** 121 unit tests + engine tests + integrity gate; native
+  input probes on Linux (WSL2) and Windows.
+- UI: visual comparison against spec + frozen baselines; fidelity checklist
+  in `docs/UI_SPEC.md`.
 
 ## 9. Known risks
 
 | Risk | Mitigation |
 |---|---|
-| Mobile decode performance | NEON paths, 22.05 kHz mono, streaming, resumable queue |
-| Float non-determinism across arches | f32, golden vectors ±1e-4 in CI |
-| No Sony ground truth | benchmark = directional evidence; manual labels supplement |
-| Vocal/valence accuracy | honest v1 proxies, versioned iteration via bench |
-| UniFFI↔RN bridge friction | spike in Phase 2, not Phase 5 |
-| C toolchain absent on dev box | install build-essential (needed for rusqlite bundled) |
+| Frozen engine can't be improved in place | Re-vendor a new frozen release; fingerprint bump triggers automatic library reprocessing. Adapter-level fixes live in `moodwave-psp-orig`. |
+| Rate-gated decode (4 rates only) | Typed `UnsupportedRate` error surfaced honestly; host-resample alternative documented and rejected for v1 (breaks bit-exact claim). |
+| Float/decode non-determinism across arches | Integer classifier; CI aarch64 parity gate on decode/PCM. |
+| No Sony ground truth | Engine validated against PSP captures in the reconstruction repo; bench datasets kept as historical directional evidence only. |
+| Web WASM rebuild drift | `pnpm --filter @moodwave/web wasm` regenerates the committed package; CI checks the workspace. |
+| Native app drifts from production crates | One-way vendored snapshots with integrity gate on the frozen engine; re-sync is a manual, documented step. |
+| Mobile decode performance (planned shells) | Streaming decode, bounded memory, resumable queue design already in the engine path. |

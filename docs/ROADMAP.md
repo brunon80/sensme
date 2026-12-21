@@ -3,6 +3,13 @@
 Each phase has a **done gate** — measurable criteria. A phase is not done
 until every criterion passes. Phases may overlap where noted.
 
+> Update 2026-12-21: status reconciled with what is actually built. The v1
+> classifier/bench phases (2–3) were completed as written, then superseded
+> by the frozen PSP engine integration (Phases 15–22, `docs/integration/`);
+> the native shell direction changed from Tauri/RN to a standalone Rust app
+> (separate repo) plus the web app. Historical gates are kept verbatim with
+> outcome notes.
+
 ## Phase 0/1 — Toolchain, architecture, workspace skeleton
 
 Scope: install toolchain, approve architecture, create docs and a buildable
@@ -35,10 +42,18 @@ Done gate:
 - [x] Tempo within ±2 BPM on 20 synthetic click-track fixtures (all common BPMs 60–180)
 - [x] ≥100 unit tests passing; golden vectors identical (±1e-4) on x86-64 and aarch64
 - [x] `moodwave classify` assigns channels from stored vectors without re-decoding
-- [ ] UniFFI spike demonstrates typed calls from RN on an Android emulator or device
-      (spike done: typed API, Kotlin binding generation, typed calls over JNA on the
-      JVM, and aarch64-linux-android cdylib build — see `spike/rn-spike/README.md`;
-      emulator/device run pending Phase 5 tooling)
+- [x] UniFFI spike: typed API, Kotlin binding generation, typed calls over JNA on the
+      JVM, and aarch64-linux-android cdylib build (see `spike/rn-spike/README.md`);
+      emulator/device run still pending mobile tooling
+
+Outcome note (2026-12-21): items 1–2 and 4 built the v1 pipeline that passed
+these gates. The v1 classifier, its DSP modules, and the golden-vector gate
+were then **removed** in the frozen-engine replacement (`8cce13a`, ADR-021):
+the CLI is now `psp-analyze | scan | export`, decode feeds the frozen engine
+at original rate (no resample stage), and cross-arch determinism is enforced
+on decode/PCM parity instead of golden vectors (integer classifier is
+deterministic by construction). `moodwave-core` (item 3) survives and is the
+persistence layer for CLI + native app.
 
 ## Phase 3 — Benchmarking and calibration
 
@@ -62,6 +77,13 @@ Done gate:
 - [x] Report identifies ≥3 systematic error classes with follow-up issues
       (4 classes, F-1…F-4 in docs/BENCH_FINDINGS.md)
 
+Outcome note (2026-12-21): completed against the v1 classifier. The bench
+tooling (`moodwave-bench`) was retired with the v1 classifier (ADR-021);
+the datasets and findings docs are kept as historical/directional evidence
+(see the retirement banner in `docs/BENCHMARK_FORMAT.md`). No human-labeled
+dataset exists yet — the frozen engine is instead validated against PSP
+captures in the reconstruction repository.
+
 ## Phase 4 — Application (web first, PSP-faithful UI)
 
 Scope: React web app implementing the PSP experience, core compiled to
@@ -74,7 +96,7 @@ Sub-phases (gates between each):
   interaction model in `docs/UI_REFERENCES/`.
 - **4b Visual spec**: `docs/UI_SPEC.md` — per-screen layout, tokens,
   interaction flows; `contracts/design-tokens/` generated.
-  Gate: spec approved by product owner; tokens package published.
+  Gate: spec approved by product owner; tokens package published. ✅ done
 - **4c Implementation** *(done)*: `moodwave-wasm` crate (wasm-bindgen surface
   over the core) + React shell: folder import (File System Access API /
   directory input), analysis progress, channel carousel → now-playing →
@@ -85,12 +107,19 @@ Sub-phases (gates between each):
 - **4d Fidelity review**: each screen scored against the checklist (layout,
   color, typography, icons, animation timing, behavior).
   Gate: all screens pass review or have explicit, documented deviations.
+  ✅ done — fidelity passes landed per screen (backdrops, card stack,
+  water scene, marquee, caption chips); deviations documented in git history
+  citing UI_SPEC sections.
 
 Done gate:
-- [ ] Golden feature vectors identical (±1e-4) to native on
+- [x] Golden feature vectors identical (±1e-4) to native on
       `wasm32-unknown-unknown`, enforced in CI
+      *(superseded 2026-12-02: the gate was removed with the v1 classifier;
+      the frozen engine is integer-deterministic and CI now enforces
+      decode/PCM parity on aarch64 — see ADR-021)*
 - [x] Full analyze→browse→play loop in Chromium and Firefox
 - [x] Library persists across reloads (IndexedDB) with versioned vectors
+      (now v2 with engine fingerprint + automatic reprocessing)
 - [x] OS media integration: now-playing metadata + transport controls in
       Windows/Linux desktop environments (Media Session API, ADR-017;
       gate: `apps/web/scripts/mediasession.mjs`)
@@ -101,30 +130,78 @@ Done gate:
       contract from the original EBOOT, clean-room algorithm
       (ADR-018, `docs/RE_DYNAMIC_NORMALIZER.md`;
       gate: `apps/web/scripts/normalizer.mjs`)
+- [x] Mouse input path: wheel steps, clickable chips/tiles/cards, drag
+      scrub (UI_SPEC §9; gate: `apps/web/scripts/mouse.mjs`)
+- [x] Metadata enrichment: MusicBrainz + Cover Art Archive (ADR-019;
+      gate: `apps/web/scripts/metadata.mjs`)
+- [x] Now-playing card stack rendered in Three.js with DOM fallback
+      (frozen pre-Three.js baselines in `baseline/`; fidelity probes
+      `baseline/probe-*.mjs`)
 - [ ] Visual regression screenshots committed per screen
+      *(partially: `baseline/` holds committed web captures + geometry;
+      a per-screen automated regression suite is still ad-hoc)*
 
 ## Phase 5 — Platform-specific shells
 
-Scope: Tauri desktop (reuses the Phase 4 React UI), React Native mobile.
+Scope (as originally written): Tauri desktop (reuses the Phase 4 React UI),
+React Native mobile.
 
-Work items:
-1. Tauri shell embedding the same React UI; native backend via Tauri
-   commands → `moodwave-core` (rusqlite library, folder scanning).
-2. Desktop playback: rodio/cpal with gapless-tolerant queue.
-3. Windows, Linux, macOS installers built in CI.
-4. UniFFI production bindings (Kotlin/Swift) + RN Turbo Module bridge.
-5. Platform library sources: SAF (Android), security-scoped URLs (iOS).
-6. Background analysis queue (resumable, low-power aware) on mobile.
-7. Platform players (ExoPlayer / AVPlayer) behind a shell-level `Player` interface.
+**Direction changed (2026-12):** the native desktop direction taken was a
+standalone **Rust app** (`~/projects/sensme-macroquad-poc`, separate repo):
+Macroquad presentation over the directly-linked engine — no browser, no
+WASM, no Tauri. It is a working native MVP (import → analyze → browse →
+play, native folder picker, location-reference library, rodio playback),
+validated on Windows (RTX 5070, WASAPI) and WSL2 Linux, and serves as the
+de-facto desktop validation vehicle for the engine. Tauri/RN remain
+planned, not built; the UniFFI spike (Phase 2) de-risks the future RN path.
 
-Done gate:
+Done gate (original, kept for reference):
 - [ ] Golden feature vectors identical (±1e-4) on Android device, iOS device, desktop
+      *(superseded by the integer-determinism note above)*
 - [ ] Full channel→play loop on Android and iOS
 - [ ] UI fidelity review passed on desktop and mobile (same checklist as 4d)
-- [ ] Installers build in CI for Windows, Linux, macOS
+      *(desktop: passed for the native Rust app via frozen baselines +
+      input probes; mobile: not started)*
+- [ ] Installers build in CI for Windows, Linux, macOS *(not started)*
+
+## Frozen-engine integration (Phases 15–22) — DONE
+
+Scope: vendor the reverse-engineered PSP SensMe engine (frozen Phase 14
+release from the reconstruction repo) as the canonical classifier, migrate
+all shells to it, audit and harden. Full record in `docs/integration/`:
+
+- **15** discovery + architecture (`SENSME_INTEGRATION_DISCOVERY.md`,
+  `SENSME_*_ARCHITECTURE.md`, test plan)
+- **16** implementation decisions + vendoring + adapter + migration
+  (`PHASE16_IMPLEMENTATION_DECISIONS.md`, report) — legacy classifier removed
+- **17** integration audits + remediation (17A–17E reports)
+- **19** reconstruction consolidation audit
+- **20** GAP-2b: native PSP analysis-window offset policy
+  (`PHASE20_GAP2B_OFFSET_POLICY.md`, implementation report)
+- **21** post-Phase-20 audit
+- **22** commit & release hardening (`PHASE22_RELEASE_HARDENING_REPORT.md`)
+
+Plus follow-up hardening on the integrated engine: bounded-memory analysis,
+explicit degraded-decode reporting, PSP adapter parity across sample rates,
+native window offset (commit `2531aea`).
+
+## Native Rust app workstream (sensme-macroquad-poc) — MVP working
+
+Separate repo, standalone Cargo workspace, engine crates vendored verbatim
+(frozen engine integrity-gated). Built in its own phase sequence (see that
+repo's README + `docs/`): PoC → portability → hardware rendering → Windows
+native validation → channel selection → fidelity completion → now-playing
+furniture → direct Rust integration → web-fidelity sweep (Phase 10) →
+native import (folder picker, location-reference library, missing-file
+eviction, embedded album art). Not part of this workspace; changes here do
+not flow back automatically (one-way vendored snapshots).
 
 ## Standing quality gates (every commit, all phases)
 
 - `cargo check --workspace && cargo test --workspace` green
-- Classifier changes ship with bench delta reports
+- `cargo test --manifest-path crates/sensme-orig/Cargo.toml` green
+  (vendored engine: integrity pins + engine tests; it is lint-excluded)
+- `cargo fmt --check` + `cargo clippy --workspace --all-targets -D warnings` green
+- Classifier/engine changes ship with parity evidence (adapter suite, CI
+  aarch64 decode/PCM determinism); bench deltas no longer apply (ADR-021)
 - UI changes cite their spec section

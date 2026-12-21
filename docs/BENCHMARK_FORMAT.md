@@ -1,5 +1,14 @@
 # Benchmark dataset format (v1)
 
+> **Status: historical (retired 2026-12-02).** The bench tooling
+> (`moodwave-bench`, `moodwave bench`/`tune`) was removed together with the
+> legacy v1 classifier in the frozen-engine replacement (ADR-021, commit
+> `8cce13a`). The datasets in `bench/datasets/` and this format spec are kept
+> as historical directional evidence; see `docs/BENCH_FINDINGS.md` for the
+> measured v0→v1 deltas. The canonical classifier is now the frozen PSP
+> engine, validated against PSP captures in the reconstruction repository —
+> no new bench datasets are produced by this repo.
+
 Datasets measure how classifier outputs agree with reference labels.
 Per AGENTS.md §4, reference labels are **directional evidence, not ground
 truth** — every dataset must record its provenance honestly.

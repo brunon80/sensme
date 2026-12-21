@@ -1,5 +1,11 @@
 # Bench findings — v0 → v1 classifier weights
 
+> **Status: historical (retired 2026-12-02).** These findings describe the
+> legacy v1 tone-axis classifier. That pipeline — including the bench tooling
+> that produced these numbers — was removed in the frozen-engine replacement
+> (ADR-021, commit `8cce13a`). The frozen PSP engine supersedes it; see
+> `docs/integration/` for the validation evidence that replaced it.
+
 Date: 2026-11-25. Dataset: `bench/datasets/synthetic-v1.json` (216 tracks,
 by-construction intent labels; see provenance in the file and
 docs/BENCHMARK_FORMAT.md). Tooling: `moodwave bench` / `moodwave tune`
