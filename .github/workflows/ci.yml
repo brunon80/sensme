@@ -16,8 +16,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: rustup component add rustfmt clippy
       # apps/macroquad's default `playback` feature links ALSA (rodio →
-      # cpal → alsa-sys), which needs the system headers on the runner.
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      # cpal → alsa-sys), and its `rfd` xdg-portal picker pulls the wayland
+      # stack (rfd → ashpd → wayland-sys, whose build script pkg-configs
+      # wayland-client) — both need system headers on the runner. (The
+      # wayland one has been red since the shell joined the workspace on
+      # 2026-12-21; dev hosts have the headers, CI images don't.)
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libwayland-dev
       # Vendored-code lint policy (Phase 17A, C-1): crates/sensme-orig is
       # byte-for-byte SHA-256-pinned to the Phase 14 release (VENDORED.md,
       # tests/integrity.rs) and must never be reformatted or lint-edited. It is
