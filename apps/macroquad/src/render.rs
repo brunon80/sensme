@@ -43,14 +43,16 @@ use crate::tokens::{
 };
 
 pub struct Renderer {
+    /// Visible backdrop texture (GPU slot A, sampled as `Texture` by the
+    /// water shader).
     pub backdrop: Texture2D,
-    /// Baked backdrop crops per entry key, as raw RGBA bytes (kept CPU-side
-    /// so the crossfade can blend them — macroquad textures expose no
-    /// readback; this mirrors scene.ts's canvas crossfade). Baked at
-    /// `bake_bucket`× the 480×272 logical screen (1× at the default
-    /// window; re-baked on window resize so the water/backdrop layer
-    /// stays sharp on supersampled scene RTs).
-    baked_rgba: std::collections::HashMap<&'static str, Vec<u8>>,
+    /// On-demand backdrop bake cache: at most the visible crop plus the
+    /// active crossfade target (was: all 16 backdrops as CPU RGBA —
+    /// 133.7 MB resident at fullscreen bucket 4; MEMORY_PERF_PLAN item 2,
+    /// root cause R1). Baked at `bake_bucket`× the 480×272 logical screen
+    /// (1× at the default window; re-baked on window resize so the
+    /// water/backdrop layer stays sharp on supersampled scene RTs).
+    bake_cache: BakeCache,
     /// Per-track album-art textures (track id → decoded cover), filled on
     /// first draw from the on-demand artwork map (`AppCore::artwork`);
     /// tracks whose art has not arrived / does not exist draw the
@@ -247,12 +249,24 @@ impl Renderer {
         let backdrop_img = load_image("assets/bg_day.png")
             .await
             .expect("assets/bg_day.png must exist (see assets/README.md)");
-        let backdrop = bake_backdrop(&backdrop_img, CANVAS_W as u32, CANVAS_H as u32);
+        // Bake the crop once: the same bytes are uploaded to the GPU
+        // texture and kept in the cache's visible slot.
+        let day_rgba = bake_backdrop_rgba(&backdrop_img, CANVAS_W as u32, CANVAS_H as u32);
+        let backdrop = Texture2D::from_rgba8(CANVAS_W as u16, CANVAS_H as u16, &day_rgba);
         // Channel tile photos (scene.ts PHOTO_MAP names under assets/bg/).
-        // The same images are the per-channel backdrop crops (scene.ts
-        // PHOTO_MAP), so bake both from one load. Bucket 1 at startup:
-        // the frozen 480×272 baselines sample exactly these bakes.
-        let (tile_tex, baked_rgba) = bake_channel_assets(1).await;
+        // Baked at startup: shot/bench mode opens on the channel grid
+        // (App::new(false) → Screen::Channels), so the tiles are needed
+        // on the first frame. Bucket 1 at startup: the frozen 480×272
+        // baselines sample exactly these bakes. Only the BACKDROP bakes
+        // are lazy now (MEMORY_PERF_PLAN item 2): the cache holds the
+        // visible crop (Daytime → bg_day.png) and, during a crossfade,
+        // its target — the other 14 backdrops never sit resident.
+        let tile_tex = bake_tiles(1).await;
+        let mut bake_cache = BakeCache::new();
+        bake_cache.set_visible(BakedCrop {
+            entry: Entry::Daytime,
+            rgba: day_rgba,
+        });
         let shadow = bake_shadow_texture(CANVAS_H);
         // Startup is always rt_scale 1: both RTs are 480×272 and the
         // reflection stays 1:1 (the frozen baselines sample exactly
@@ -275,7 +289,7 @@ impl Renderer {
             .expect("assets/fonts/SourceSans3-Regular.ttf must exist");
         Self {
             backdrop,
-            baked_rgba,
+            bake_cache,
             cover_cache: std::collections::HashMap::new(),
             cover_lru: LruOrder::new(COVER_CACHE_MAX),
             placeholder_cache: std::collections::HashMap::new(),
@@ -329,6 +343,12 @@ impl Renderer {
         )
     }
 
+    /// Bake one entry's backdrop crop at the current bucket (on-demand;
+    /// see `bake_crop_sync`).
+    fn bake_crop(&self, entry: Entry) -> BakedCrop {
+        bake_crop_sync(entry, self.bake_bucket)
+    }
+
     /// Window size changed: the blit mapping follows, and the scene RTs
     /// are recreated at the letterbox viewport's pixel size (capped at
     /// `MAX_RT_SCALE`× the logical screen; the reflection RT goes
@@ -356,8 +376,9 @@ impl Renderer {
         // water shader samples the backdrop photo by normalized uv, so a
         // 480×272 bake stretched over a 6× RT reads as heavy blur (the
         // reported fullscreen background blur). Queue a re-bake at the
-        // ceil of the fit scale (debounced by the main loop — decoding
-        // 16 JPEGs must not run per resize event).
+        // ceil of the fit scale (debounced by the main loop — the
+        // re-bake decodes 16 tile JPEGs + up to 2 backdrop crops, so it
+        // must not run per resize event).
         let bucket = (fit.scale.ceil() as u32).clamp(1, MAX_BAKE_SCALE);
         if bucket != self.bake_bucket {
             self.pending_bucket = Some(bucket);
@@ -369,78 +390,86 @@ impl Renderer {
         self.pending_bucket.is_some()
     }
 
-    /// Apply a queued backdrop/tile re-bake (see `resize`). Rebuilds the
-    /// visible backdrop texture at the new resolution; an in-flight
-    /// crossfade re-uploads it on the next frame.
+    /// Apply a queued backdrop/tile re-bake (see `resize`). Re-bakes the
+    /// 16 tile textures (the grid shows them together) and ONLY the live
+    /// backdrop crops — the visible entry plus the crossfade target when
+    /// a fade is in flight (MEMORY_PERF_PLAN item 2: the old code
+    /// re-baked all 16 backdrops on every debounced resize). Rebuilds
+    /// the visible backdrop texture at the new resolution; an in-flight
+    /// crossfade re-uploads its target on the next frame.
     pub async fn apply_pending_bake(&mut self) {
         let Some(b) = self.pending_bucket.take() else {
             return;
         };
-        let (tile_tex, baked_rgba) = bake_channel_assets(b).await;
-        self.tile_tex = tile_tex;
-        self.baked_rgba = baked_rgba;
+        self.tile_tex = bake_tiles(b).await;
         self.bake_bucket = b;
+        // Re-bake the visible crop from source at the new bucket (the
+        // Daytime → bg_day.png mapping lives in `bake_crop`).
+        let crop = self.bake_crop(self.cur_entry);
         let (bw, bh) = self.bake_dims();
-        // Daytime's visible backdrop comes from bg_day.png (the baseline
-        // source), not the bg/ JPEG — keep that mapping when rebuilding.
-        let rgba = if self.cur_entry == Entry::Daytime {
-            let img = load_image("assets/bg_day.png")
-                .await
-                .expect("assets/bg_day.png must exist (see assets/README.md)");
-            bake_backdrop_rgba(&img, bw, bh)
-        } else {
-            match self.baked_rgba.get(self.cur_entry.bg_key()) {
-                Some(v) => v.clone(),
-                None => return,
-            }
-        };
-        self.backdrop = Texture2D::from_rgba8(bw as u16, bh as u16, &rgba);
+        self.backdrop = Texture2D::from_rgba8(bw as u16, bh as u16, &crop.rgba);
+        self.bake_cache.set_visible(crop);
+        // Re-bake the crossfade target too when a fade is live; the
+        // in-flight blend re-uploads it on the next frame (same as the
+        // visible crop). With no fade the cache holds exactly one crop.
+        if let Some(te) = self.bake_cache.target_entry() {
+            let crop = self.bake_crop(te);
+            self.bake_cache.set_target(crop);
+        }
     }
 
     /// Set the visible backdrop photo to `entry` without a crossfade
     /// (interactive boot: the time-of-day channel opens on its own photo,
     /// like the web shell's boot screen — not the pinned Daytime bake).
+    /// Bakes the entry on demand (item 2); the cache's ≤2-entry policy
+    /// evicts the previous visible crop.
     pub async fn set_backdrop_entry(&mut self, entry: Entry) {
         self.cur_entry = entry;
+        let crop = self.bake_crop(entry);
         let (bw, bh) = self.bake_dims();
-        // Daytime maps to bg_day.png (the baseline source), same as
-        // `apply_pending_bake`.
-        let rgba = if entry == Entry::Daytime {
-            let img = load_image("assets/bg_day.png")
-                .await
-                .expect("assets/bg_day.png must exist (see assets/README.md)");
-            bake_backdrop_rgba(&img, bw, bh)
-        } else {
-            match self.baked_rgba.get(entry.bg_key()) {
-                Some(v) => v.clone(),
-                None => return,
-            }
-        };
-        self.backdrop = Texture2D::from_rgba8(bw as u16, bh as u16, &rgba);
+        self.backdrop = Texture2D::from_rgba8(bw as u16, bh as u16, &crop.rgba);
+        self.bake_cache.set_visible(crop);
     }
 
     /// Crossfade the backdrop photo to `entry`'s at mix `p` (0 = current,
     /// 1 = target): the same CPU blend the reference does in
-    /// `scene.ts crossfade` (the water shader stays untouched).
+    /// `scene.ts crossfade` (the water shader stays untouched). Both
+    /// crops are baked on demand into the ≤2-entry cache — the visible
+    /// entry and the fade target; at `p >= 1` the target is promoted and
+    /// the outgoing entry evicted.
     pub fn set_backdrop_mix(&mut self, from: Entry, to: Entry, p: f32) {
         if p <= 0.0 {
             return;
         }
+        // Reconcile the visible slot: the fade's `from` must be the
+        // visible backdrop. Normally it already is; a new fade started
+        // before the previous one completed promotes the live target
+        // (no re-bake), anything else bakes fresh.
+        if self.bake_cache.visible_key() != Some(from.bg_key()) {
+            if self.bake_cache.target_entry() == Some(from) {
+                self.bake_cache.promote_target();
+            } else {
+                let crop = self.bake_crop(from);
+                let (bw, bh) = self.bake_dims();
+                self.backdrop = Texture2D::from_rgba8(bw as u16, bh as u16, &crop.rgba);
+                self.bake_cache.set_visible(crop);
+            }
+            self.cur_entry = from;
+        }
+        if self.bake_cache.target_key() != Some(to.bg_key()) {
+            let crop = self.bake_crop(to);
+            self.bake_cache.set_target(crop);
+        }
         if p >= 1.0 {
             self.cur_entry = to;
+            self.bake_cache.promote_target();
         }
-        let merged = match (self.bake_for(from), self.bake_for(to)) {
+        let merged = match (self.bake_cache.get(from), self.bake_cache.get(to)) {
             (Some(a), Some(b)) => blend_rgba(a, b, p),
-            (None, Some(b)) => b.clone(),
-            (Some(a), None) => a.clone(),
-            (None, None) => return,
+            _ => return,
         };
         let (bw, bh) = self.bake_dims();
         self.backdrop = Texture2D::from_rgba8(bw as u16, bh as u16, &merged);
-    }
-
-    fn bake_for(&self, entry: Entry) -> Option<&Vec<u8>> {
-        self.baked_rgba.get(entry.bg_key())
     }
 
     /// Start a frame: render the scene into the 480×272 RT.
@@ -2148,9 +2177,11 @@ fn raster_px(size: f32, rt_scale: f32) -> u16 {
 const MAX_RT_SCALE: f32 = 6.0;
 
 /// Backdrop/tile bake cap (× the 480×272 logical screen). 4× covers
-/// typical maximized windows (fit scale ≤ 4) at ~133 MB of RGBA for all
-/// 16 backdrops; beyond that the backdrop is mildly soft while geometry
-/// and text stay sharp (MAX_RT_SCALE 6).
+/// typical maximized windows (fit scale ≤ 4); beyond that the backdrop
+/// is mildly soft while geometry and text stay sharp (MAX_RT_SCALE 6).
+/// (The old "~133 MB of RGBA for all 16 backdrops" rationale is gone:
+/// backdrops are now baked on demand, ≤2 live — MEMORY_PERF_PLAN item
+/// 2 — so the cap bounds per-crop resolution, not total residency.)
 const MAX_BAKE_SCALE: u32 = 4;
 
 /// Render-target dimensions for a scene-RT supersampling factor
@@ -2197,27 +2228,22 @@ const ALL_ENTRIES: [Entry; 16] = [
     Entry::Newly,
 ];
 
-/// Load every channel photo once and bake both the tile texture and the
-/// backdrop crop at `bucket`× the logical screen. Used at startup (1×,
-/// keeping the frozen baselines exact) and on window-resize re-bakes.
-async fn bake_channel_assets(
-    bucket: u32,
-) -> (
-    std::collections::HashMap<Entry, Texture2D>,
-    std::collections::HashMap<&'static str, Vec<u8>>,
-) {
-    let (bw, bh) = (CANVAS_W as u32 * bucket, CANVAS_H as u32 * bucket);
+/// Load every channel photo once and bake the 16 tile textures at
+/// `bucket`× the logical card size. Used at startup (1×, keeping the
+/// frozen baselines exact — shot/bench mode opens on the grid) and on
+/// window-resize re-bakes. Backdrop crops are NOT baked here anymore
+/// (MEMORY_PERF_PLAN item 2): they are baked on demand (`bake_crop`)
+/// and at most two sit in the cache.
+async fn bake_tiles(bucket: u32) -> std::collections::HashMap<Entry, Texture2D> {
     let mut tile_tex = std::collections::HashMap::new();
-    let mut baked_rgba = std::collections::HashMap::new();
     for e in ALL_ENTRIES {
         let path = format!("assets/bg/{}.jpg", e.bg_key());
         let img = load_jpeg(&path)
             .await
             .unwrap_or_else(|err| panic!("{path}: {err}"));
         tile_tex.insert(e, bake_tile(&img, bucket));
-        baked_rgba.insert(e.bg_key(), bake_backdrop_rgba(&img, bw, bh));
     }
-    (tile_tex, baked_rgba)
+    tile_tex
 }
 
 type Vec4Array6 = [Vec4; 6];
@@ -2586,10 +2612,114 @@ fn rect_quad(x0: f32, y0: f32, x1: f32, y1: f32, texture: &Texture2D) -> Mesh {
 // Textures
 // ---------------------------------------------------------------------------
 
-/// Port of `renderBackdropPhoto` (scene.ts): crop the token band of the
-/// photo into the region above the waterline; bilinear resampling.
-fn bake_backdrop(img: &Image, w: u32, h: u32) -> Texture2D {
-    Texture2D::from_rgba8(w as u16, h as u16, &bake_backdrop_rgba(img, w, h))
+/// One baked backdrop crop: the entry it belongs to + its RGBA bytes
+/// at the current bake bucket (4 bytes/px over
+/// CANVAS_W×bake_bucket · CANVAS_H×bake_bucket).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BakedCrop {
+    entry: Entry,
+    rgba: Vec<u8>,
+}
+
+/// On-demand backdrop bake cache — at most TWO live crops (MEMORY_PERF_PLAN
+/// item 2, root cause R1): the visible backdrop and, while a channel-switch
+/// crossfade runs, its target. The old design kept all 16 backdrops as CPU
+/// RGBA permanently (133.7 MB resident at fullscreen bucket 4); the ≤2-entry
+/// policy bounds residency to two crops and bakes each entry on first need
+/// (`bake_crop_sync`).
+///
+/// Pure policy state — no GL, no I/O — unit-tested below; the Renderer
+/// mirrors the two slots as GPU textures (`backdrop` / `backdrop_b`) and
+/// re-uploads only when a slot's crop changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BakeCache {
+    visible: Option<BakedCrop>,
+    target: Option<BakedCrop>,
+}
+
+impl BakeCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of live crops (invariant: never more than 2). Test hook —
+    /// the Renderer enforces the bound structurally (two slots).
+    #[cfg(test)]
+    fn live_count(&self) -> usize {
+        usize::from(self.visible.is_some()) + usize::from(self.target.is_some())
+    }
+
+    /// The visible crop's entry key (None before the first bake).
+    fn visible_key(&self) -> Option<&'static str> {
+        self.visible.as_ref().map(|c| c.entry.bg_key())
+    }
+
+    /// The target crop's entry, if a crossfade is live.
+    fn target_entry(&self) -> Option<Entry> {
+        self.target.as_ref().map(|c| c.entry)
+    }
+
+    /// The target crop's entry key, if a crossfade is live.
+    fn target_key(&self) -> Option<&'static str> {
+        self.target.as_ref().map(|c| c.entry.bg_key())
+    }
+
+    /// RGBA bytes for `entry`'s crop, from either slot (visible first).
+    fn get(&self, entry: Entry) -> Option<&Vec<u8>> {
+        let key = entry.bg_key();
+        self.visible
+            .as_ref()
+            .filter(|c| c.entry.bg_key() == key)
+            .or_else(|| self.target.as_ref().filter(|c| c.entry.bg_key() == key))
+            .map(|c| &c.rgba)
+    }
+
+    /// Install `crop` as the visible backdrop, evicting the previous
+    /// visible entry (boot landing, resize re-bake, fade completion).
+    /// The target slot is left untouched — a fade in flight keeps its
+    /// target, so the ≤2 invariant holds by construction.
+    fn set_visible(&mut self, crop: BakedCrop) {
+        self.visible = Some(crop);
+    }
+
+    /// Install the crossfade target (first mix frame of a fade).
+    fn set_target(&mut self, crop: BakedCrop) {
+        self.target = Some(crop);
+    }
+
+    /// Move the target crop to the visible slot, evicting the previous
+    /// visible entry. Used at fade completion (the target becomes the
+    /// visible backdrop) and when a new fade starts before the previous
+    /// one completed (the outgoing entry — already live as the target —
+    /// becomes the new visible without re-baking). No-op without a
+    /// target.
+    fn promote_target(&mut self) {
+        if let Some(t) = self.target.take() {
+            self.visible = Some(t);
+        }
+    }
+}
+
+/// Bake one entry's backdrop crop on demand at `bucket`× the logical
+/// screen (MEMORY_PERF_PLAN item 2 — the old code baked all 16 up
+/// front and on every resize). Daytime maps to bg_day.png (the
+/// baseline source, as in `set_backdrop_entry`/`apply_pending_bake`);
+/// every other entry to its bg/<key>.jpg photo. Synchronous by design:
+/// the crossfade path needs the crop inside a frame, and the photos
+/// are small bundled assets (~40–260 KB JPEGs, one 5 MB PNG). A
+/// missing/undecodable asset panics — same policy as the startup bake
+/// (a broken install, not a runtime path).
+fn bake_crop_sync(entry: Entry, bucket: u32) -> BakedCrop {
+    let (bw, bh) = (CANVAS_W as u32 * bucket, CANVAS_H as u32 * bucket);
+    let img = if entry == Entry::Daytime {
+        decode_image_sync("assets/bg_day.png")
+    } else {
+        decode_image_sync(&format!("assets/bg/{}.jpg", entry.bg_key()))
+    };
+    BakedCrop {
+        entry,
+        rgba: bake_backdrop_rgba(&img, bw, bh),
+    }
 }
 
 fn bake_backdrop_rgba(img: &Image, w: u32, h: u32) -> Vec<u8> {
@@ -2648,6 +2778,23 @@ async fn load_jpeg(path: &str) -> Result<Image, String> {
         height: h as u16,
         bytes: img.into_raw(),
     })
+}
+
+/// Synchronous PNG/JPEG decode for the on-demand backdrop bake path
+/// (item 2 — the startup path uses macroquad's async loaders). Same
+/// panic policy as `bake_tiles`: the assets are bundled, so a missing
+/// or undecodable file is a broken install, not a runtime path.
+fn decode_image_sync(path: &str) -> Image {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let img = image::load_from_memory(&bytes)
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    Image {
+        width: w as u16,
+        height: h as u16,
+        bytes: img.into_raw(),
+    }
 }
 
 /// Cover-crop a photo to the card aspect at 2×`bucket` the logical card
@@ -2913,6 +3060,83 @@ mod tests {
         assert_eq!(rt_dims(6.0), ((2880, 1632), (1440, 816)));
         // Degenerate scale never yields a zero-sized RT.
         assert_eq!(rt_dims(0.0), ((1, 1), (1, 1)));
+    }
+
+    fn crop(entry: Entry, byte: u8) -> BakedCrop {
+        BakedCrop {
+            entry,
+            rgba: vec![byte; 4],
+        }
+    }
+
+    /// ≤2-entry bake policy (perf plan Item 2 / R1): the cache holds the
+    /// visible crop plus, while a crossfade runs, its target — never more.
+    #[test]
+    fn bake_cache_never_exceeds_two_live_crops() {
+        let mut c = BakeCache::new();
+        assert_eq!(c.live_count(), 0);
+        c.set_visible(crop(Entry::Daytime, 1));
+        assert_eq!(c.live_count(), 1);
+        assert_eq!(c.visible_key(), Some("day"));
+        // A fade starts: the target joins — 2 live, the invariant cap.
+        c.set_target(crop(Entry::Evening, 2));
+        assert_eq!(c.live_count(), 2);
+        assert_eq!(c.target_key(), Some("evening"));
+        // Replacing either slot swaps in place; the count never grows.
+        c.set_target(crop(Entry::Night, 3));
+        assert_eq!(c.live_count(), 2);
+        c.set_visible(crop(Entry::Morning, 4));
+        assert_eq!(c.live_count(), 2);
+        assert_eq!(c.visible_key(), Some("morning"));
+        // Both slots are reachable by entry key (visible first).
+        assert_eq!(c.get(Entry::Morning), Some(&vec![4u8; 4]));
+        assert_eq!(c.get(Entry::Night), Some(&vec![3u8; 4]));
+        assert_eq!(c.get(Entry::Daytime), None);
+    }
+
+    /// Fade completion promotes the target to the visible slot and evicts
+    /// the outgoing entry (2 live → 1).
+    #[test]
+    fn bake_cache_fade_completion_evicts_the_outgoing_entry() {
+        let mut c = BakeCache::new();
+        c.set_visible(crop(Entry::Morning, 1));
+        c.set_target(crop(Entry::Evening, 2));
+        assert_eq!(c.live_count(), 2);
+        c.promote_target();
+        assert_eq!(c.live_count(), 1);
+        assert_eq!(c.visible_key(), Some("evening"));
+        assert_eq!(c.target_key(), None);
+        // The promoted crop's bytes survive the move (no re-bake).
+        assert_eq!(c.get(Entry::Evening), Some(&vec![2u8; 4]));
+    }
+
+    /// Resize re-bake (`apply_pending_bake`) re-bakes the live set in
+    /// place: the visible entry keeps its slot, a live target keeps its
+    /// slot, and with no fade the cache holds exactly one crop.
+    #[test]
+    fn bake_cache_resize_rebake_keeps_the_live_set() {
+        let mut c = BakeCache::new();
+        c.set_visible(crop(Entry::Daytime, 1));
+        // Re-bake the visible crop at the new bucket (different bytes):
+        // same slot, same key, fresh bytes.
+        c.set_visible(crop(Entry::Daytime, 9));
+        assert_eq!(c.live_count(), 1);
+        assert_eq!(c.visible_key(), Some("day"));
+        assert_eq!(c.get(Entry::Daytime), Some(&vec![9u8; 4]));
+        // A fade in flight across the re-bake: both slots re-baked.
+        c.set_target(crop(Entry::Evening, 2));
+        c.set_visible(crop(Entry::Daytime, 8));
+        c.set_target(crop(Entry::Evening, 7));
+        assert_eq!(c.live_count(), 2);
+        assert_eq!(c.get(Entry::Daytime), Some(&vec![8u8; 4]));
+        assert_eq!(c.get(Entry::Evening), Some(&vec![7u8; 4]));
+        // Promote with no target is a no-op (never panics, never grows).
+        c.promote_target();
+        assert_eq!(c.visible_key(), Some("evening"));
+        let mut empty = BakeCache::new();
+        empty.promote_target();
+        assert_eq!(empty.live_count(), 0);
+        assert_eq!(empty.visible_key(), None);
     }
 
     #[test]
