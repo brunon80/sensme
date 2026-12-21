@@ -54,8 +54,13 @@ pub struct Renderer {
     /// Per-track album-art textures (track id → decoded cover), filled on
     /// first draw from the on-demand artwork map (`AppCore::artwork`);
     /// tracks whose art has not arrived / does not exist draw the
-    /// synthesized placeholder instead (see `placeholder`).
+    /// synthesized placeholder instead (see `placeholder`). Bounded by the
+    /// [`COVER_CACHE_MAX`] LRU (see `cover_lru`).
     cover_cache: std::collections::HashMap<u64, Texture2D>,
+    /// LRU ordering for [`cover_cache`]: track ids, most-recently-used
+    /// first. A pure container (no GL types) so the eviction order is
+    /// unit-tested headless.
+    cover_lru: LruOrder,
     /// Synthesized no-art placeholders, cached per carousel entry (the web
     /// shell caches its placeholder texture per entry the same way).
     placeholder_cache: std::collections::HashMap<crate::channels::Entry, Texture2D>,
@@ -137,6 +142,13 @@ pub struct CardFrame {
 /// the scene clear.
 pub const BG_BASE: Color = Color::new(11.0 / 255.0, 13.0 / 255.0, 18.0 / 255.0, 1.0);
 
+/// Hard cap on the decoded-cover cache (entries), evicting least-recently-
+/// used beyond it — parity with the web shell's texture LRU
+/// (`TEX_CACHE_MAX = 48`, apps/web/src/ui/cards3d.ts). Bounds cover memory
+/// at `cap × max-cover bytes` (~48 × 2.25 MB worst case with the 768 px
+/// decode downscale) instead of growing for the whole session.
+const COVER_CACHE_MAX: usize = 48;
+
 impl Renderer {
     pub async fn new(aspect: f32) -> Self {
         let backdrop_img = load_image("assets/bg_day.png")
@@ -172,6 +184,7 @@ impl Renderer {
             backdrop,
             baked_rgba,
             cover_cache: std::collections::HashMap::new(),
+            cover_lru: LruOrder::new(COVER_CACHE_MAX),
             placeholder_cache: std::collections::HashMap::new(),
             last_furniture_dbg: None,
             shadow,
@@ -440,12 +453,17 @@ impl Renderer {
         }
     }
 
-    /// The card's cover texture: the file's embedded album art (decoded and
-    /// cached per track id on first draw), or the synthesized placeholder
-    /// when the art has not arrived yet (the on-demand fetch is in flight),
-    /// the file carries none, or the bytes are undecodable — web parity:
-    /// NowPlaying falls back to its placeholder card for tracks without
-    /// embedded art.
+    /// The card's cover texture: the file's embedded album art (decoded,
+    /// downscaled to ≤[`COVER_MAX_EDGE`] px, and cached per track id on
+    /// first draw), or the synthesized placeholder when the art has not
+    /// arrived yet (the on-demand fetch is in flight), the file carries
+    /// none, or the bytes are undecodable — web parity: NowPlaying falls
+    /// back to its placeholder card for tracks without embedded art.
+    ///
+    /// Every hit touches the LRU. Because live cards are drawn every frame,
+    /// their ids are always MRU and can never be evicted — that is why no
+    /// separate "live set" guard is needed here, unlike the web's
+    /// `evictTextures` (which skips pairs still mapped by a live card).
     fn cover_for(
         &mut self,
         st_id: usize,
@@ -457,9 +475,13 @@ impl Renderer {
             if let Some(bytes) = artwork.get(&q.id).map(|a| a.as_ref()) {
                 if !bytes.is_empty() {
                     if let Some(tex) = self.cover_cache.get(&q.id) {
+                        self.cover_lru.touch(q.id);
                         return tex.clone();
                     }
                     if let Some(tex) = decode_cover(bytes) {
+                        if let Some(evicted) = self.cover_lru.insert(q.id) {
+                            self.cover_cache.remove(&evicted);
+                        }
                         self.cover_cache.insert(q.id, tex.clone());
                         return tex;
                     }
@@ -2118,21 +2140,95 @@ pub fn dim_frame(f: &CardFrame, anchor: Vec3, _aspect: f32, scale: f32) -> CardF
     }
 }
 
-/// Reflection clone frame: the card's frame mirrored + squashed about the
-/// card's OWN bottom edge (cards3d.ts: `y' = (1+cr)·yb − cr·y`).
-/// Decode embedded album-art bytes (JPEG/PNG) into a texture. `None` for
-/// undecodable or oversized bytes — the caller falls back to the
-/// placeholder cover (web parity: placeholder card without embedded art).
-fn decode_cover(bytes: &[u8]) -> Option<Texture2D> {
+/// Maximum decoded cover edge in px. Cards draw at ~200 px logical; at
+/// the 4× RT supersampling a card occupies ≈800 RT px, so 768 px is 1:1
+/// at 4× and only mildly soft at the 6× cap — invisible on a card of that
+/// size. The web shell ships 500–600 px sources that the browser upscales,
+/// so this is ≥ web quality. Also bounds per-cover memory at
+/// 768×768×4 ≈ 2.25 MB (vs 4 MB+ at 1000²+ source resolutions).
+const COVER_MAX_EDGE: u32 = 768;
+
+/// LRU ordering for the cover cache — a PURE container (unit-testable
+/// headless; `Texture2D` cannot be). `order` holds track ids,
+/// most-recently-used first.
+///
+/// Why touch-per-draw is sufficient: every drawn card calls `cover_for`
+/// every frame, so live cards' ids are always MRU and can never be
+/// evicted — hence no separate "live set" guard is needed, unlike the
+/// web's `evictTextures` (which skips textures still mapped by a live
+/// card).
+struct LruOrder {
+    cap: usize,
+    /// Track ids, most-recently-used first.
+    order: Vec<u64>,
+}
+
+impl LruOrder {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            order: Vec::new(),
+        }
+    }
+
+    /// Mark `id` as most-recently-used (cache hit). No-op when unknown.
+    fn touch(&mut self, id: u64) {
+        if let Some(pos) = self.order.iter().position(|&x| x == id) {
+            if pos > 0 {
+                let v = self.order.remove(pos);
+                self.order.insert(0, v);
+            }
+        }
+    }
+
+    /// Insert `id` as most-recently-used, evicting the least-recently-used
+    /// entry when over cap. Returns the evicted id, if any.
+    fn insert(&mut self, id: u64) -> Option<u64> {
+        // Re-insert (evicted then re-decoded) must not duplicate the id.
+        if let Some(pos) = self.order.iter().position(|&x| x == id) {
+            self.order.remove(pos);
+        }
+        self.order.insert(0, id);
+        if self.order.len() > self.cap {
+            Some(self.order.pop().expect("order non-empty"))
+        } else {
+            None
+        }
+    }
+}
+
+/// Decode embedded album-art bytes (JPEG/PNG) into `(width, height, RGBA)`,
+/// downscaling to fit within [`COVER_MAX_EDGE`]×[`COVER_MAX_EDGE`] with
+/// aspect preserved (Lanczos3) when either edge exceeds the cap. Pure —
+/// unit-tested headless. `None` for undecodable bytes — the caller falls
+/// back to the placeholder cover (web parity: placeholder card without
+/// embedded art).
+fn cover_rgba(bytes: &[u8]) -> Option<(u16, u16, Vec<u8>)> {
     let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    let img = if w > COVER_MAX_EDGE || h > COVER_MAX_EDGE {
+        let scale = COVER_MAX_EDGE as f32 / w.max(h) as f32;
+        let nw = ((w as f32 * scale).round() as u32).max(1);
+        let nh = ((h as f32 * scale).round() as u32).max(1);
+        image::DynamicImage::ImageRgba8(image::imageops::resize(
+            &img,
+            nw,
+            nh,
+            image::imageops::FilterType::Lanczos3,
+        ))
+    } else {
+        img
+    };
     let (w, h) = (
         u16::try_from(img.width()).ok()?,
         u16::try_from(img.height()).ok()?,
     );
-    let rgba = img.to_rgba8();
-    Some(Texture2D::from_rgba8(w, h, &rgba))
+    let rgba = img.to_rgba8().into_raw();
+    Some((w, h, rgba))
 }
 
+/// Reflection clone frame: the card's frame mirrored + squashed about the
+/// card's OWN bottom edge (cards3d.ts: `y' = (1+cr)·yb − cr·y`).
 pub fn refl_frame(cam: &CardCamera, st: &CardState) -> CardFrame {
     let f = card_frame(cam, st);
     let yb = f.center.y - f.hy;
@@ -2143,6 +2239,15 @@ pub fn refl_frame(cam: &CardCamera, st: &CardState) -> CardFrame {
         hy: f.hy * cr,
         yaw: f.yaw,
     }
+}
+
+/// Decode embedded album-art bytes into a texture: the pure
+/// [`cover_rgba`] step (decode + 768 px downscale) followed by the GL
+/// upload. `None` for undecodable bytes — the caller falls back to the
+/// placeholder cover.
+fn decode_cover(bytes: &[u8]) -> Option<Texture2D> {
+    let (w, h, rgba) = cover_rgba(bytes)?;
+    Some(Texture2D::from_rgba8(w, h, &rgba))
 }
 
 /// Shadow plane frame: same transform enlarged by the blur margin and
@@ -2870,5 +2975,126 @@ mod tests {
         ];
         assert!(point_in_quad(5.0, 5.0, &q));
         assert!(!point_in_quad(15.0, 5.0, &q));
+    }
+
+    // ── Item 3: cover cache LRU + decode-time downscale ──────────────
+
+    /// LRU: a cache hit (`touch`) moves the id to MRU, so the next
+    /// overflow evicts the true LRU entry — not the touched one. Touching
+    /// an unknown id is a no-op.
+    #[test]
+    fn lru_touch_on_hit_protects_entry() {
+        let mut lru = LruOrder::new(3);
+        assert_eq!(lru.insert(1), None);
+        assert_eq!(lru.insert(2), None);
+        assert_eq!(lru.insert(3), None);
+        // Touch 1 (cache hit) → 1 becomes MRU; LRU is now 2.
+        lru.touch(1);
+        // Overflow evicts 2 (the true LRU), keeps 1 and 3.
+        assert_eq!(lru.insert(4), Some(2));
+        assert_eq!(lru.order, vec![4, 1, 3]);
+        // Unknown id: no-op, no duplicate.
+        lru.touch(99);
+        assert_eq!(lru.order, vec![4, 1, 3]);
+    }
+
+    /// LRU: overflow evicts the oldest entries in order and the cap is
+    /// respected (100 inserts into a cap-48 cache → 52 evictions, 48 left).
+    #[test]
+    fn lru_evicts_oldest_on_overflow_and_respects_cap() {
+        let mut lru = LruOrder::new(COVER_CACHE_MAX);
+        let mut evicted = Vec::new();
+        for id in 0..100u64 {
+            if let Some(e) = lru.insert(id) {
+                evicted.push(e);
+            }
+        }
+        assert_eq!(evicted, (0..52u64).collect::<Vec<_>>());
+        assert_eq!(lru.order.len(), COVER_CACHE_MAX);
+        // Remaining entries are the most recently inserted, MRU-first.
+        assert_eq!(lru.order[0], 99);
+        assert_eq!(lru.order[COVER_CACHE_MAX - 1], 52);
+    }
+
+    /// LRU: repeatedly-touched ids are never evicted — the live-card case
+    /// (a drawn card touches its id every frame, so it is always MRU).
+    #[test]
+    fn lru_repeatedly_touched_ids_never_evicted() {
+        let mut lru = LruOrder::new(4);
+        for id in 0..4u64 {
+            lru.insert(id);
+        }
+        // Simulate a live card drawn every frame: id 0 is touched on every
+        // round while ids 4..12 cycle through the cache.
+        for id in 4..12u64 {
+            lru.touch(0);
+            lru.insert(id);
+        }
+        assert!(lru.order.contains(&0), "touched id 0 must survive");
+        assert_eq!(lru.order.len(), 4);
+    }
+
+    /// LRU: re-inserting an existing id moves it to MRU without
+    /// duplicating (the evicted-then-re-decoded path stays consistent).
+    #[test]
+    fn lru_reinsert_moves_to_mru_without_duplicate() {
+        let mut lru = LruOrder::new(2);
+        lru.insert(1);
+        lru.insert(2);
+        lru.touch(1);
+        assert_eq!(lru.insert(1), None);
+        assert_eq!(lru.order, vec![1, 2]);
+    }
+
+    /// Synthetic gradient JPEG (the encoder gets real data to chew on).
+    fn make_test_jpeg(w: u32, h: u32) -> Vec<u8> {
+        let img = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_fn(
+            w,
+            h,
+            |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]),
+        ));
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+            .expect("jpeg encode in test");
+        bytes
+    }
+
+    /// Synthetic gradient PNG (lossless: dimensions survive exactly).
+    fn make_test_png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_fn(
+            w,
+            h,
+            |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]),
+        ));
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .expect("png encode in test");
+        bytes
+    }
+
+    /// cover_rgba: a 1000×800 JPEG downscales to fit within 768 px with
+    /// aspect preserved (768×614), RGBA buffer matches the dims.
+    #[test]
+    fn cover_rgba_downscales_large_jpeg() {
+        let (w, h, rgba) = cover_rgba(&make_test_jpeg(1000, 800)).expect("valid jpeg");
+        assert_eq!((w, h), (768, 614));
+        assert!(w <= COVER_MAX_EDGE as u16 && h <= COVER_MAX_EDGE as u16);
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+    }
+
+    /// cover_rgba: sources within the cap pass through unchanged.
+    #[test]
+    fn cover_rgba_leaves_small_images_unchanged() {
+        let (w, h, rgba) = cover_rgba(&make_test_png(300, 300)).expect("valid png");
+        assert_eq!((w, h), (300, 300));
+        assert_eq!(rgba.len(), 300 * 300 * 4);
+    }
+
+    /// cover_rgba: undecodable bytes → None (placeholder path), including
+    /// the empty-bytes case `cover_for` guards before decoding.
+    #[test]
+    fn cover_rgba_rejects_garbage() {
+        assert!(cover_rgba(b"this is not an image").is_none());
+        assert!(cover_rgba(&[]).is_none());
     }
 }
