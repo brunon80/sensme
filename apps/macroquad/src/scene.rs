@@ -185,6 +185,31 @@ impl Scene {
         out
     }
 
+    /// Queue indices whose artwork should be resident: every card the
+    /// scene can draw — the outgoing card (k=-1), every visible slot
+    /// (k=0..slots.len()-1), and the next card about to enter
+    /// (k=slots.len()) — clamped to the queue length.
+    ///
+    /// Prefetching this set (rather than a fixed numeric window) means a
+    /// visible card never draws the placeholder while its bytes are in
+    /// flight, whatever the slot-chain length, and navigation requests an
+    /// entering card's art one slot before it slides in. The set is
+    /// derived from the same (pos, pending) pair `targets()` uses, so it
+    /// tracks the stack exactly.
+    pub fn prefetch_indices(&self, queue_len: usize) -> Vec<usize> {
+        let base = self.pending.unwrap_or(self.pos) as i32;
+        // One past the last visible slot: the next card to enter.
+        let hi = self.slots.len() as i32;
+        let mut out = Vec::with_capacity((hi + 2).max(0) as usize);
+        for k in -1..=hi {
+            let idx = base + k;
+            if idx >= 0 && (idx as usize) < queue_len {
+                out.push(idx as usize);
+            }
+        }
+        out
+    }
+
     /// cards3d.ts `setTargets`: new cards appear at their target; changed
     /// targets restart the tween from the current values.
     fn rebuild(&mut self, now: f64) {
@@ -329,6 +354,33 @@ mod tests {
         assert_eq!(s.pos, 5); // clamped at the end
         s.next(0.0);
         assert_eq!(s.pending, None);
+    }
+
+    /// Prefetch window = every drawable card (outgoing + all visible
+    /// slots + the next entering), clamped to the queue — the whole
+    /// on-screen stack, not a fixed numeric window.
+    #[test]
+    fn prefetch_indices_cover_the_drawn_stack_and_clamp() {
+        let scene = Scene::new(40, ASPECT);
+        let slots_len = scene.slots.len();
+        // pos 0, no pending: k=-1 clamps away → indices 0..=slots.len().
+        let idx = scene.prefetch_indices(40);
+        assert!(idx.contains(&0));
+        assert!(idx.contains(&slots_len), "next-entering card must prefetch");
+        assert!(!idx.contains(&(slots_len + 1)));
+        assert_eq!(idx.len(), slots_len + 1);
+
+        // Pending staged at 5: the window shifts to base=5 (outgoing=4).
+        let mut s2 = Scene::new(40, ASPECT);
+        s2.pending = Some(5);
+        let idx2 = s2.prefetch_indices(40);
+        assert!(idx2.contains(&4)); // outgoing card keeps its cover
+        assert!(idx2.contains(&5));
+        assert!(idx2.contains(&(5 + slots_len)));
+
+        // Queue shorter than the chain: only real indices.
+        let s3 = Scene::new(3, ASPECT);
+        assert_eq!(s3.prefetch_indices(3), vec![0, 1, 2]);
     }
 
     /// Missing-file eviction: the queue loses one entry and `rebind` keeps

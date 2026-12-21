@@ -1384,28 +1384,25 @@ fn current_entry(app: &App) -> Option<&QueueEntry> {
     app.queue.get(app.scene.pos % app.queue.len().max(1))
 }
 
-/// Prefetch the album art for the live card window — the current
-/// position −1 … +3, clamped to the queue bounds (the confirmed track,
-/// the one before it, and the next three candidates): every track whose
-/// id is neither in `core.artwork` (already arrived) nor in
+/// Prefetch the album art for every card the scene draws — the outgoing
+/// card, all visible slots, and the next one entering (`Scene::
+/// prefetch_indices`, derived from the live (pos, pending) pair and the
+/// slot-chain length, clamped to the queue). Every track whose id is
+/// neither in `core.artwork` (already arrived) nor in
 /// `core.artwork_requested` (in flight) gets an `ArtworkFor` command, so
-/// the first draw never waits on the worker. Called wherever the queue
-/// changes: channel entry, snapshot refresh, scene pos/pending change.
-/// Cheap no-ops once the window is covered (the guard sets absorb the
-/// repeats).
+/// no visible card waits on the worker and navigation loads the entering
+/// card's cover on demand. Called wherever the queue changes: channel
+/// entry, snapshot refresh, scene pos/pending change. Cheap no-ops once
+/// the set is covered (the guard sets absorb the repeats).
 fn prefetch_artwork(app: &App, core: &mut AppCore) {
     let len = app.queue.len();
     if len == 0 {
         return;
     }
-    let pos = app.scene.pending.unwrap_or(app.scene.pos);
-    let lo = pos.saturating_sub(1);
-    let hi = (pos + 3).min(len - 1);
-    if lo > hi {
-        return;
-    }
-    for q in &app.queue[lo..=hi] {
-        core.request_artwork(q.id);
+    for idx in app.scene.prefetch_indices(len) {
+        if let Some(q) = app.queue.get(idx) {
+            core.request_artwork(q.id);
+        }
     }
 }
 
