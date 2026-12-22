@@ -149,9 +149,6 @@ jobs:
           cargo test -p sensme-poc
           cargo test --manifest-path crates/sensme-orig/Cargo.toml
 
-      - name: Build AppImage
-        run: apps/macroquad/installer/appimage/build_appimage.sh
-
       - name: Resolve channel and version
         id: meta
         run: |
@@ -168,6 +165,14 @@ jobs:
             echo "channel=dev" >> "$GITHUB_OUTPUT"
             echo "version=$ver.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Build AppImage
+        # The release pipeline injects the resolved version (dev channel:
+        # run-numbered), exactly the role /DMyAppVersion plays for the .iss;
+        # a bare local run of the script falls back to Cargo.toml.
+        env:
+          MOODWAVE_APPIMAGE_VERSION: ${{ steps.meta.outputs.version }}
+        run: apps/macroquad/installer/appimage/build_appimage.sh
 
       - name: Publish AppImage (same release as the Windows installer)
         env:

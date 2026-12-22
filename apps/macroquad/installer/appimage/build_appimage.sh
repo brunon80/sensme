@@ -66,8 +66,12 @@ APP_NAME="Moodwave"
 
 # --- version: apps/macroquad/Cargo.toml -- the single source of truth, so
 # --- artifact name / installer / script never drift (same parse as
-# --- moodwave.iss's /DMyAppVersion and release.yml's meta step).
-ver="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/apps/macroquad/Cargo.toml" | head -1)"
+# --- moodwave.iss's /DMyAppVersion and release.yml's meta step). The
+# --- MOODWAVE_APPIMAGE_VERSION env var overrides it for the release
+# --- pipeline (dev channel: the run-numbered version, exactly the role
+# --- /DMyAppVersion plays for the .iss); a bare local run keeps the
+# --- Cargo.toml version.
+ver="${MOODWAVE_APPIMAGE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/apps/macroquad/Cargo.toml" | head -1)}"
 [ -n "$ver" ] || {
     echo "[appimage] could not read version from apps/macroquad/Cargo.toml" >&2
     exit 1
