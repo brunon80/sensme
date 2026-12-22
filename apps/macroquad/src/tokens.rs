@@ -58,9 +58,10 @@ pub mod np {
 pub mod carousel {
     /// Vertical center of the grid (viewport fraction from the top).
     pub const CENTER_Y: f32 = 0.5;
-    /// Card size: w 0.18 vw, h 0.26 vh.
-    pub const CARD_W: f32 = 0.18;
-    pub const CARD_H: f32 = 0.26;
+    /// Card size: w 0.20 vw, h 0.25 vh — wide rectangles (aspect ≈ 1.41,
+    /// R-7 capture + R-6 footage), not squares.
+    pub const CARD_W: f32 = 0.20;
+    pub const CARD_H: f32 = 0.25;
     /// Gaps (never overlap even at selectedScale).
     pub const COL_GAP: f32 = 0.035;
     pub const ROW_GAP: f32 = 0.04;
@@ -95,7 +96,12 @@ pub mod carousel {
     pub const FAR_DIM: f32 = 0.12;
     /// Tile border (styles.css `.tile img`): 2px white 0.7 + soft glow
     /// `0 0 8px 1px rgba(255,255,255,.35)`; selected: 2px `tileBorder`
-    /// + `0 0 10px 2px rgba(255,255,255,.85)` + `0 0 34px 8px tileGlow`.
+    /// plus `0 0 10px 2px rgba(255,255,255,.85)` and `0 0 34px 8px tileGlow`.
+    /// CSS border/shadow px are fixed in *window* px (they never scale
+    /// with the viewport, unlike the dvh/vw/vmin sizes) — the renderer
+    /// divides these by the RT supersampling factor (`render::fixed_px`)
+    /// so they keep their PWA width on large windows instead of scaling
+    /// with the scene.
     pub const BORDER_W: f32 = 2.0;
     pub const BORDER_ALPHA: f32 = 0.7;
     pub const SEL_BORDER_ALPHA: f32 = 1.0;

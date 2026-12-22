@@ -51,6 +51,14 @@ The whole app is one continuous scene:
   proprietary PSP font: Source Sans 3 / system-ui), medium weight.
 - **Furniture**: clock+battery top-right; button captions bottom;
   update indicator top-left (all toggleable per R-2).
+- **Hairlines are fixed pixels**: borders and glows (`.cap-key` 1px,
+  `.tile img` 2px + box-shadow) are specified in CSS px and never scale
+  with the viewport — only sizes (`dvh`/`vw`/`vmin`) do. The macroquad
+  shell mirrors this: it draws those strokes at `css_px ÷ rt_scale`
+  logical px (`render::fixed_px`), so they read as the same hairline as
+  the PWA at any window size instead of inflating 4–8× on large
+  windows. At `rt_scale = 1` (the frozen 480×272 baseline) the values
+  are unchanged, so the baseline shots stay pixel-identical.
 
 Tokens: `tokens.json` (canonical), `tokens.css`, `tokens.ts`.
 
@@ -74,9 +82,11 @@ Layout (rest state):
   The app boots on the current time-of-day channel, already playing
   (autoplay policy may block; START retries). Gate:
   `apps/web/scripts/grid.mjs`.
-- Card size `carousel.card` (w 0.18 vw, h 0.26 vh), gaps `colGap`
-  0.035 / `rowGap` 0.04 — sparse enough that the scaled selection
-  never overlaps its neighbors.
+- Card size `carousel.card` (w 0.20 vw, h 0.25 vh) — wide rectangles
+  (aspect ≈ 1.41), not squares: measured from the product-owner PSP
+  capture of 2026-12-22 (R-7) and re-checked against the R-6 footage
+  frames; gaps `colGap` 0.035 / `rowGap` 0.04 — sparse enough that the
+  scaled selection never overlaps its neighbors.
 - Card content: the channel's backdrop photo (per-channel mapping,
   fallback default), cover-cropped; rounded corners `r 0.012`; every
   card has a light border (2px white 0.7) + soft glow.
@@ -90,7 +100,17 @@ Layout (rest state):
   never touch); perspective 1.4 H; far columns dim slightly; stepping
   rotates the globe (420 ms transform morph).
 - Selected card: scale `carousel.selectedScale` 1.12 + stronger white
-  glow. Bottom-row cards reflect on the floor.
+  glow. Bottom-row cards reflect on the floor. Only the selected card
+  scales — the other row's same-column neighbour stays at normal size
+  (operator review 2026-12-22; the PSP original grows one card).
+- Grid rows (operator correction 2026-12-22, superseding the earlier
+  "pre-selected in front" reading of R-6/R-7): rows follow the manual
+  channel order with NO swap — the back row leads with the time-of-day
+  channel (directly above Shuffle All in the same column), the front
+  row with Shuffle's neighbours (Relax, Upbeat, …). The selected card
+  renders in its own row; the R-6/R-7 captures showed a front-row
+  selection only because the playing channel there (Upbeat) naturally
+  lives in the front row. The name stays pinned under the bottom row.
 - Channel name: centered under the bottom row, `type.title`, white with
   shadow + floor reflection.
 - Captions bottom-LEFT, chip style: each control is a bordered key chip
@@ -103,7 +123,13 @@ Interaction (R-2):
   across grid changes when the channel is still on the grid). Grid
   scroll animates `motion.carouselStep` 420 ms
   (`cubic-bezier 0.25,0.1,0.25,1`); tiles scrolled into view fade in
-  (`motion.tileInMs` 300 ms) and the channel name crossfades.
+  (`motion.tileInMs` 300 ms) and the channel name crossfades. Row
+  steps animate the incoming card's grow + glow exactly like column
+  steps (operator review 2026-12-22 — vertical had no grow animation).
+  The render window is the union of the old and new column windows
+  during a step, collapsing one step later, so tiles leaving the grid
+  slide fully off-screen before unmounting instead of popping at the
+  edge (operator review 2026-12-22).
 - ◯/Enter confirms → now-playing (`motion.enterNowPlaying` 240 ms).
 - Touch (UI_SPEC §9): horizontal flicks move the selection in the flick
   direction (swipe left → one column right, matching now-playing's

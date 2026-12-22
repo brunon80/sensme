@@ -193,8 +193,8 @@ export const tokens = {
     "carousel": {
       "centerY": 0.5,
       "card": {
-        "w": 0.18,
-        "h": 0.26
+        "w": 0.2,
+        "h": 0.25
       },
       "colGap": 0.035,
       "rowGap": 0.04,

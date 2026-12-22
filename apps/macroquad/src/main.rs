@@ -1971,7 +1971,8 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
             }
         }
         "ch_row" => {
-            app.ch.move_row(0, 1_000.0);
+            // R-7: boot lands on the FRONT row, so the row step goes back.
+            app.ch.move_row(1, 1_000.0);
             1_210.0 // 50% of the step
         }
         "ch_enter" => {

@@ -3,6 +3,7 @@
 // between columns and ↑/↓ move within a column. The selected card scales
 // up slightly with a light glow; the grid scrolls horizontally to keep it
 // centered.
+import { useEffect, useState } from "react";
 import { tokens } from "../../../../contracts/design-tokens/tokens";
 import { photoUrlFor } from "./scene";
 import { entryName, type GridCell } from "./channels";
@@ -30,10 +31,23 @@ export function Carousel({ grid, selected, counts, phase, onSelect, dragFrac = 0
   const sel = grid[Math.min(selected, grid.length - 1)]!;
   const selCol = sel.col;
 
-  const cards: GridCell[] = [];
-  for (const cell of grid) {
-    if (cell.col >= selCol - 2 && cell.col <= selCol + 2) cards.push(cell);
-  }
+  // Render window: one column WIDER than the visible ±2 band (±3), so a
+  // column leaving the window sits at offset ±4 (fully off-screen, even
+  // under the globe yaw/perspective) by the time the window collapses.
+  // The window is the UNION of the old and new column windows during a
+  // step, collapsing to the new window one step later (winCol lag):
+  // leaving tiles keep rendering while they slide fully off-screen and
+  // unmount there — never mid-slide at the visible edge (operator review
+  // 2026-12-22: corner tiles popped without animation). The Rust shell
+  // keeps parity here.
+  const [winCol, setWinCol] = useState(sel.col);
+  useEffect(() => {
+    const t = setTimeout(() => setWinCol(sel.col), 430);
+    return () => clearTimeout(t);
+  }, [sel.col]);
+  const winLo = Math.min(winCol, sel.col) - 3;
+  const winHi = Math.max(winCol, sel.col) + 3;
+  const rendered: GridCell[] = grid.filter((c) => c.col >= winLo && c.col <= winHi);
 
   const t = tokens.layout.carousel;
   const g = t.globe;
@@ -46,7 +60,7 @@ export function Carousel({ grid, selected, counts, phase, onSelect, dragFrac = 0
 
   return (
     <div className={`carousel ${phase ?? ""} ${dragging ? "dragging" : ""}`}>
-      {cards.map((cell) => {
+      {rendered.map((cell) => {
         const { entry, row } = cell;
         // Offset from the selected column; dragFrac shifts the effective
         // selection fractionally, rotating the globe under the pointer.
@@ -65,7 +79,14 @@ export function Carousel({ grid, selected, counts, phase, onSelect, dragFrac = 0
         const dim = 1 - Math.min(2, Math.abs(col)) * 0.12; // far cards darker
         // Selected card grows; during a drag the growth is interpolated by
         // distance so the incoming card scales up as it nears the center.
-        const scale = 1 + (t.selectedScale - 1) * Math.max(0, 1 - Math.abs(col));
+        // Only the selected row participates: the other row's same-column
+        // card keeps normal size (PSP original grows just the selected
+        // card — operator review 2026-12-22, screenshot of the grown
+        // back-row card).
+        const scale =
+          row === sel.row
+            ? 1 + (t.selectedScale - 1) * Math.max(0, 1 - Math.abs(col))
+            : 1;
         const style = {
           width: `${t.card.w * 100}dvw`,
           height: `${t.card.h * 100}dvh`,

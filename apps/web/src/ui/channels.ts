@@ -33,7 +33,13 @@ export interface GridCell {
 /** The channel grid (UI_SPEC §1). Top row: the current time-of-day channel
  * (or all five when View Settings → All Day Channels is ON), then
  * Energetic, Mellow, Emotional, Dance, Favourites. Bottom row: Shuffle,
- * Relax, Upbeat, Lounge, Extreme, Newly Added. */
+ * Relax, Upbeat, Lounge, Extreme, Newly Added.
+ *
+ * Rows follow the manual channel order with NO row swap (operator
+ * correction 2026-12-22): the time-of-day channel sits directly ABOVE
+ * Shuffle All in the same column, as in the PSP original — the R-7
+ * captures only showed a front-row selection because the playing channel
+ * there (Upbeat) naturally lives in the front row. */
 export function carouselGrid(allDayChannels: boolean, hour: number): GridCell[] {
   const top: CarouselEntry[] = [
     ...(allDayChannels ? TOD_CHANNELS : [todForHour(hour)]),

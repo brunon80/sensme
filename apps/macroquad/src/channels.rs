@@ -153,6 +153,12 @@ pub struct GridCell {
 /// current time-of-day channel (or all five when all-day is on), then
 /// Energetic, Mellow, Emotional, Dance, Favourites. Bottom row: Shuffle,
 /// Relax, Upbeat, Lounge, Extreme, Newly Added.
+///
+/// Rows follow the manual channel order with NO row swap (operator
+/// correction 2026-12-22): the time-of-day channel sits directly ABOVE
+/// Shuffle All in the same column, as in the PSP original — the R-7
+/// captures only showed a front-row selection because the playing channel
+/// there (Upbeat) naturally lives in the front row.
 pub fn carousel_grid(all_day: bool, hour: usize) -> Vec<GridCell> {
     let top: Vec<Entry> = if all_day {
         vec![
@@ -250,10 +256,20 @@ pub struct ChannelState {
     col_from: f32,
     col_to: f32,
     col_t0: f64,
+    row_from: f32,
+    row_to: f32,
+    row_t0: f64,
     /// Tile fade-in start per entry (tileIn 300 ms when scrolled into view).
     fade_t0: HashMap<Entry, f64>,
-    /// Entries currently inside the render window (selCol ± 2).
+    /// Entries currently inside the render window (selCol ± 3, or the union
+    /// of the old and new windows during a step).
     window: Vec<Entry>,
+    /// Window the step is heading to; `window` is the UNION of old and new
+    /// during the step and collapses to this once the slide ends, so
+    /// dropped tiles unmount off-screen instead of popping at the edge
+    /// (operator review 2026-12-22).
+    window_target: Vec<Entry>,
+    win_t0: f64,
     /// Name fade-in start (keyed remount + fadeUp in the reference).
     name_t0: f64,
     /// Screen transition.
@@ -273,16 +289,23 @@ impl ChannelState {
             .iter()
             .position(|c| c.entry == tod_for_hour(hour))
             .unwrap_or(0);
-        let window: Vec<Entry> = visible_window(&grid, sel as i64);
+        let window: Vec<Entry> = visible_window(&grid, col_of(&grid, sel) as i64);
+        let window_target = window.clone();
         let sel_col = col_of(&grid, sel);
+        let sel_row = grid[sel].row as f32;
         Self {
             grid,
             sel,
             col_from: sel_col,
             col_to: sel_col,
             col_t0: -motion::CAROUSEL_STEP_MS,
+            row_from: sel_row,
+            row_to: sel_row,
+            row_t0: -motion::CAROUSEL_STEP_MS,
             fade_t0: window.iter().map(|e| (*e, -motion::TILE_IN_MS)).collect(),
             window,
+            window_target,
+            win_t0: -motion::CAROUSEL_STEP_MS,
             name_t0: -motion::CAROUSEL_STEP_MS,
             phase: Phase::On,
             phase_t0: -motion::ENTER_NP_MS,
@@ -396,13 +419,30 @@ impl ChannelState {
         self.col_from = self.sel_col(now);
         self.col_to = col_of(&self.grid, i);
         self.col_t0 = now;
+        // Row step: animate the row fraction the same way, so ↑/↓ grows the
+        // incoming card like ←/→ does (operator review 2026-12-22: vertical
+        // navigation had no grow animation while horizontal had one).
+        self.row_from = self.sel_row(now);
+        self.row_to = self.selected_cell().row as f32;
+        self.row_t0 = now;
         // Tiles scrolled into view fade in (tileIn); the window follows
-        // the TARGET column instantly, like the reference's re-render.
+        // the TARGET column instantly, like the reference's re-render —
+        // but the RENDERED window is the union of old and new until the
+        // slide ends, so dropped tiles keep rendering (sliding off-screen)
+        // instead of popping at the edge (operator review 2026-12-22).
         let win = visible_window(&self.grid, col_of(&self.grid, i) as i64);
         for e in &win {
             self.fade_t0.entry(*e).or_insert(now);
         }
-        self.window = win;
+        let mut union = self.window.clone();
+        for e in &win {
+            if !union.contains(e) {
+                union.push(*e);
+            }
+        }
+        self.window = union;
+        self.window_target = win;
+        self.win_t0 = now;
         // Name: keyed remount + fadeUp in the reference.
         if self.selected_entry() != prev_entry {
             self.name_t0 = now;
@@ -416,6 +456,14 @@ impl ChannelState {
         let p = progress(now, self.col_t0, motion::CAROUSEL_STEP_MS);
         let e = carousel_ease()(p) as f32;
         self.col_from + (self.col_to - self.col_from) * e
+    }
+
+    /// Fractional selection row during a ↑/↓ step (mirrors `sel_col`, so
+    /// vertical navigation eases exactly like the horizontal globe step).
+    pub fn sel_row(&self, now: f64) -> f32 {
+        let p = progress(now, self.row_t0, motion::CAROUSEL_STEP_MS);
+        let e = carousel_ease()(p) as f32;
+        self.row_from + (self.row_to - self.row_from) * e
     }
 
     /// Grid visibility animation value 0..1 (1 = fully visible).
@@ -455,8 +503,13 @@ impl ChannelState {
     }
 
     /// Name rise offset (fadeUp: translateY 1.2dvh → 0), in vh fractions.
+    /// Positive = the label starts 1.2dvh BELOW its final bottom edge and
+    /// rises into place while fading in (CSS `translateY(+1.2dvh)` → 0;
+    /// +y is down, matching the np-text fadeUp at the render site). The
+    /// old body returned a percent-scaled offset that the render site
+    /// subtracted, which dropped the label from above the screen instead.
     pub fn name_rise(&self, now: f64) -> f32 {
-        1.2 * (1.0 - self.name_alpha(now))
+        0.012 * (1.0 - self.name_alpha(now))
     }
 
     /// True when the grid's enter/exit transition has finished.
@@ -464,17 +517,33 @@ impl ChannelState {
         progress(now, self.phase_t0, motion::ENTER_NP_MS) >= 1.0
     }
 
+    /// The window to render this frame: the target window once a step's
+    /// slide has ended, otherwise the union window (dropped tiles stay
+    /// mounted while they slide off-screen instead of popping at the edge —
+    /// operator review 2026-12-22).
+    fn render_window(&self, now: f64) -> &[Entry] {
+        if self.window != self.window_target
+            && progress(now, self.win_t0, motion::CAROUSEL_STEP_MS) >= 1.0
+        {
+            &self.window_target
+        } else {
+            &self.window
+        }
+    }
+
     /// Tiles to draw this frame with their tweened geometry (painter's
     /// order: far columns first, like the reference's zIndex = 30 + |col|·2
     /// inverted).
     pub fn tiles(&self, now: f64, aspect: f32) -> Vec<TileGeom> {
+        let win = self.render_window(now);
         let sel_col = self.sel_col(now);
+        let sel_row = self.sel_row(now);
         let gs = self.grid_scale(now);
         let ga = self.grid_vis(now);
         let sel_cell = self.selected_cell();
         let mut out: Vec<TileGeom> = Vec::new();
         for cell in &self.grid {
-            if !self.window.contains(&cell.entry) {
+            if !win.contains(&cell.entry) {
                 continue;
             }
             let t0 = *self.fade_t0.get(&cell.entry).unwrap_or(&0.0);
@@ -482,6 +551,7 @@ impl ChannelState {
             out.push(tile_geom(
                 cell,
                 sel_col,
+                sel_row,
                 sel_cell.col,
                 sel_cell.row,
                 gs,
@@ -502,10 +572,14 @@ fn col_of(grid: &[GridCell], i: usize) -> f32 {
     grid[i.min(grid.len() - 1)].col as f32
 }
 
-/// Render window: columns selCol−2 … selCol+2 (Carousel.tsx).
+/// Render window: columns selCol−3 … selCol+3 (Carousel.tsx). One column
+/// WIDER than the visible ±2 band: a column leaving the window then
+/// unmounts at offset ±4 — fully off-screen — instead of popping at the
+/// visible edge mid-slide (operator review 2026-12-22: PWA corner tiles
+/// vanished without animation on steps).
 fn visible_window(grid: &[GridCell], sel_col: i64) -> Vec<Entry> {
     grid.iter()
-        .filter(|c| (c.col as i64 - sel_col).abs() <= 2)
+        .filter(|c| (c.col as i64 - sel_col).abs() <= 3)
         .map(|c| c.entry)
         .collect()
 }
@@ -521,6 +595,7 @@ fn progress(now: f64, t0: f64, dur: f64) -> f64 {
 pub fn tile_geom(
     cell: &GridCell,
     sel_col: f32,
+    sel_row: f32,
     sel_col_target: usize,
     sel_row_target: u8,
     grid_scale: f32,
@@ -547,8 +622,14 @@ pub fn tile_geom(
     };
     let y = bottom_edge + cb::CARD_H / 2.0 - 0.5;
     // Selected card grows; during a step the growth interpolates by
-    // distance so the incoming card scales up as it nears the center.
-    let scale = 1.0 + (cb::SELECTED_SCALE - 1.0) * (1.0 - col.abs()).max(0.0);
+    // distance so the incoming card scales up as it nears the center — on
+    // BOTH axes: `col` for ←/→ and `row` for ↑/↓ (operator review
+    // 2026-12-22: vertical navigation must grow like horizontal did). At
+    // rest the other row's same-column card keeps normal size (its row
+    // offset is ±1), per the PSP original which grows one card.
+    let row_off = cell.row as f32 - sel_row;
+    let d = col.abs().max(row_off.abs());
+    let scale = 1.0 + (cb::SELECTED_SCALE - 1.0) * (1.0 - d).max(0.0);
     let dim = 1.0 - col.abs().min(2.0) * cb::FAR_DIM;
     let opacity = (if empty { cb::EMPTY_OPACITY } else { 1.0 }) * dim * grid_alpha;
     TileGeom {
@@ -580,7 +661,9 @@ mod tests {
         let g = carousel_grid(false, 12);
         // 6 columns × 2 rows.
         assert_eq!(g.len(), 12);
-        // Column-major: bottom cell then top cell per column.
+        // Column-major: bottom cell then top cell per column (no row swap:
+        // the time-of-day channel sits above Shuffle All — operator
+        // correction 2026-12-22).
         assert_eq!(
             g[0],
             GridCell {
@@ -683,7 +766,7 @@ mod tests {
     fn move_col_keeps_row_and_clamps() {
         let mut s = state();
         s.move_col(1, 0.0);
-        // Same row (top), next column.
+        // Same row (back — the time-of-day channel's natural row), next col.
         assert_eq!(s.selected_entry(), Entry::Energetic);
         s.move_col(-1, 0.0);
         assert_eq!(s.selected_entry(), Entry::Daytime);
@@ -719,10 +802,74 @@ mod tests {
     #[test]
     fn move_row_toggles_within_the_column() {
         let mut s = state();
+        // Natural rows (no swap): the boot channel starts on the BACK row.
+        assert_eq!(s.selected_entry(), Entry::Daytime);
+        assert_eq!(s.grid[s.sel].row, 1);
         s.move_row(0, 0.0);
         assert_eq!(s.selected_entry(), Entry::Shuffle);
         s.move_row(1, 0.0);
         assert_eq!(s.selected_entry(), Entry::Daytime);
+    }
+
+    /// Operator review 2026-12-22: ↑/↓ must grow the incoming card like
+    /// ←/→ (vertical navigation had no grow animation). The row fraction
+    /// tweens over carouselStep and the scale ramp follows |col| and |row|;
+    /// the glow lands on the incoming card from the step start, exactly as
+    /// the horizontal step does.
+    #[test]
+    fn vertical_step_grows_the_incoming_card_like_horizontal() {
+        let base = cb::CARD_W * A / 2.0;
+        let mut s = state();
+        // At rest: selected (back) card grown, same-column front card normal.
+        let tiles = s.tiles(10_000.0, A);
+        let sel = tiles.iter().find(|t| t.entry == Entry::Daytime).unwrap();
+        assert!((sel.hx / base - 1.12).abs() < 1e-6);
+        // Row move to the front row (Shuffle).
+        s.move_row(0, 100.0);
+        let at0 = s.tiles(100.0, A);
+        let inc = at0.iter().find(|t| t.entry == Entry::Shuffle).unwrap();
+        let out = at0.iter().find(|t| t.entry == Entry::Daytime).unwrap();
+        assert!((inc.hx / base - 1.0).abs() < 1e-6, "incoming starts normal");
+        assert!((out.hx / base - 1.12).abs() < 1e-6, "outgoing starts grown");
+        assert!(
+            inc.selected,
+            "glow lands on the incoming card at step start"
+        );
+        // Mid-step: incoming grows, outgoing shrinks — both interpolated.
+        let mid = s.tiles(100.0 + motion::CAROUSEL_STEP_MS / 2.0, A);
+        let inc = mid.iter().find(|t| t.entry == Entry::Shuffle).unwrap();
+        let out = mid.iter().find(|t| t.entry == Entry::Daytime).unwrap();
+        assert!(inc.hx / base > 1.0 && inc.hx / base < 1.12);
+        assert!(out.hx / base > 1.0 && out.hx / base < 1.12);
+        // Settled: incoming grown, outgoing normal.
+        let end = s.tiles(100.0 + motion::CAROUSEL_STEP_MS + 1.0, A);
+        assert!(
+            (end.iter().find(|t| t.entry == Entry::Shuffle).unwrap().hx / base - 1.12).abs() < 1e-6
+        );
+        assert!(
+            (end.iter().find(|t| t.entry == Entry::Daytime).unwrap().hx / base - 1.0).abs() < 1e-6
+        );
+    }
+
+    /// Operator correction 2026-12-22: rows follow the manual order with NO
+    /// swap — the boot (time-of-day) channel sits directly ABOVE Shuffle All
+    /// in the same column (the R-7 captures showed a front-row selection only
+    /// because the playing channel there, Upbeat, naturally lives in front).
+    #[test]
+    fn time_of_day_channel_sits_above_shuffle_all() {
+        let g = carousel_grid(false, 12);
+        let tod = g.iter().find(|c| c.entry == tod_for_hour(12)).unwrap();
+        assert_eq!(tod.row, 1, "boot channel on the back row");
+        let shuffle = g.iter().find(|c| c.entry == Entry::Shuffle).unwrap();
+        assert_eq!(shuffle.row, 0);
+        assert_eq!(
+            shuffle.col, tod.col,
+            "same column: Daytime above Shuffle All"
+        );
+        // All-day grid: same natural placement.
+        let g = carousel_grid(true, 12);
+        let tod = g.iter().find(|c| c.entry == tod_for_hour(12)).unwrap();
+        assert_eq!(tod.row, 1);
     }
 
     #[test]
@@ -762,6 +909,11 @@ mod tests {
         assert!((sel.hx / (cb::CARD_W * A / 2.0) - 1.12).abs() < 1e-6);
         assert!((sel.opacity - 1.0).abs() < 1e-6);
         assert!(sel.selected);
+        // The other row's same-column card does NOT grow (PSP original:
+        // only the selected card scales — operator review 2026-12-22).
+        let same_col_other_row = tiles.iter().find(|t| t.entry == Entry::Shuffle).unwrap();
+        assert!(!same_col_other_row.selected);
+        assert!((same_col_other_row.hx / (cb::CARD_W * A / 2.0) - 1.0).abs() < 1e-6);
         // Column +1: x = (0.18+0.035)·aspect, z = 0.12·(1−cos25°)·aspect,
         // yaw = −10°, dim 0.88.
         let right = tiles.iter().find(|t| t.entry == Entry::Energetic).unwrap();
@@ -798,6 +950,7 @@ mod tests {
     fn row_curve_bows_rows_toward_the_center() {
         let s = state();
         let tiles = s.tiles(10_000.0, A);
+        // Front-row outer column vs front-row center column.
         let bottom0 = tiles.iter().find(|t| t.entry == Entry::Shuffle).unwrap();
         let bottom2 = tiles.iter().find(|t| t.entry == Entry::Upbeat).unwrap();
         // Outer bottom-row cards rise toward the center.
@@ -845,7 +998,7 @@ mod tests {
     #[test]
     fn window_follows_the_target_column_and_fades_in() {
         let mut s = state();
-        // At rest: columns 0..2 visible (sel col 0, window ±2).
+        // At rest: columns 0..3 visible (sel col 0, window ±3; col 4 off).
         assert!(s
             .tiles(10_000.0, A)
             .iter()
@@ -865,6 +1018,26 @@ mod tests {
         assert!((extreme.opacity - 0.76).abs() < 1e-6);
     }
 
+    /// Operator review 2026-12-22: a tile dropping out of the window keeps
+    /// rendering through the step (sliding off-screen) and unmounts only
+    /// when the window collapses — it never pops at the edge.
+    #[test]
+    fn dropped_tiles_survive_the_step_then_unmount_offscreen() {
+        let mut s = state();
+        s.move_col(3, 0.0); // window covers all six columns
+        s.move_col(1, 100.0); // target window drops col 0
+        let during = s.tiles(190.0, A);
+        assert!(
+            during.iter().any(|t| t.entry == Entry::Daytime),
+            "dropped tile must keep rendering mid-step"
+        );
+        let after = s.tiles(100.0 + motion::CAROUSEL_STEP_MS + 1.0, A);
+        assert!(
+            !after.iter().any(|t| t.entry == Entry::Daytime),
+            "dropped tile unmounts once the window collapses"
+        );
+    }
+
     #[test]
     fn name_crossfade_restarts_on_change() {
         let mut s = state();
@@ -872,6 +1045,26 @@ mod tests {
         s.move_col(1, 100.0);
         assert!((s.name_alpha(100.0)).abs() < 1e-9);
         assert!((s.name_alpha(520.0) - 1.0).abs() < 1e-9);
+    }
+
+    /// fadeUp direction (PWA parity, UI_SPEC §1): at the change the label
+    /// starts 1.2dvh BELOW its final bottom (positive rise, +y is down —
+    /// CSS `translateY(+1.2dvh)` → 0) and eases into place. The old body
+    /// returned a percent-scaled offset the render site subtracted, which
+    /// dropped the label from above the screen instead.
+    #[test]
+    fn name_rise_starts_below_and_rises_into_place() {
+        let mut s = state();
+        // Settled: no offset.
+        assert!((s.name_rise(10_000.0)).abs() < 1e-9);
+        s.move_col(1, 100.0);
+        // At t0: invisible, offset = +0.012 vh (1.2dvh below the final).
+        assert!((s.name_rise(100.0) - 0.012).abs() < 1e-9);
+        // Mid-animation: shrinking, still below the final position.
+        let mid = s.name_rise(100.0 + motion::CAROUSEL_STEP_MS / 2.0);
+        assert!(mid > 0.0 && mid < 0.012, "mid rise {mid}");
+        // Settled again: exactly 0.
+        assert!((s.name_rise(520.0)).abs() < 1e-9);
     }
 
     #[test]
@@ -894,8 +1087,8 @@ mod tests {
             col: 1,
             row: 1,
         };
-        let full = tile_geom(&cell, 0.0, 0, 0, 1.0, 1.0, false, A);
-        let small = tile_geom(&cell, 0.0, 0, 0, 0.82, 0.82, false, A);
+        let full = tile_geom(&cell, 0.0, 0.0, 0, 0, 1.0, 1.0, false, A);
+        let small = tile_geom(&cell, 0.0, 0.0, 0, 0, 0.82, 0.82, false, A);
         assert!((small.center[0] - full.center[0] * 0.82).abs() < 1e-6);
         assert!((small.center[1] - full.center[1] * 0.82).abs() < 1e-6);
         assert!((small.center[2] - full.center[2]).abs() < 1e-6);

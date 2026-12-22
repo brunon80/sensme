@@ -760,8 +760,13 @@ void main() {
 /// Rounded-rect SDF (corners `tileRadius`, styles.css `border-radius:
 /// inherit`), photo, and the 2px light border (`.tile img`
 /// `border: 2px solid rgba(255,255,255,.7)`; selected `tileBorder`
-/// #FFFFFF). Reflection mode reproduces `.tile-reflect`: the image is
-/// flipped, opacity 0.28, mask 0.5 → 0 over 70% of the height.
+/// #FFFFFF). CSS border/shadow px are fixed in *window* px, so the
+/// renderer passes `BORDER_W / rt_scale` (render::fixed_px) and the AA
+/// band scales with it (`0.75·W … 1.25·W` — identical to the old fixed
+/// ±0.5 px band at the 2 px baseline, bit-for-bit at rt_scale 1) so the
+/// line stays crisp at any window size. Reflection mode reproduces
+/// `.tile-reflect`: the image is flipped, opacity 0.28, mask 0.5 → 0
+/// over 70% of the height.
 pub const TILE_FRAG_GLSL: &str = r#"#version 100
 precision mediump float;
 varying vec2 uv;
@@ -769,7 +774,7 @@ varying float alpha;
 uniform sampler2D Texture;
 uniform vec2 uCardSize;      // quad size in logical px
 uniform float uRadius;       // corner radius, px (scaled with the quad)
-uniform float uBorderW;      // border width, px
+uniform float uBorderW;      // border width, logical px (CSS fixed px ÷ rt_scale)
 uniform float uBorderA;      // border alpha (0.7 unselected, 1.0 selected)
 uniform float uReflect;      // 1.0 = floor-reflection mode
 uniform float uReflA;        // reflection base opacity
@@ -789,7 +794,11 @@ void main() {
     tuv.y = 1.0 - uv.y;
   }
   vec3 c = texture2D(Texture, tuv).rgb;
-  float border = 1.0 - smoothstep(uBorderW - 0.5, uBorderW + 0.5, -d);
+  // AA band = ±25% of the border width: identical to the old fixed
+  // ±0.5 px band at the 2 px baseline (rt_scale 1, bit-for-bit), and it
+  // keeps the line crisp (≈1 RT px transition) when the renderer narrows
+  // the border to a fixed window-pixel width on large windows.
+  float border = 1.0 - smoothstep(uBorderW * 0.75, uBorderW * 1.25, -d);
   c = mix(c, vec3(1.0), border * uBorderA);
   gl_FragColor = vec4(c, a * mask);
 }
@@ -846,7 +855,9 @@ fragment float4 fragmentShader(
     tuv.y = 1.0 - in.uv.y;
   }
   float3 c = Texture.sample(texSmplr, tuv).rgb;
-  float border = 1.0 - smoothstep(u.uBorderW - 0.5, u.uBorderW + 0.5, -d);
+  // AA band = ±25% of the border width (GLSL parity — see TILE_FRAG_GLSL):
+  // identical to the old fixed ±0.5 px band at the 2 px baseline.
+  float border = 1.0 - smoothstep(u.uBorderW * 0.75, u.uBorderW * 1.25, -d);
   c = mix(c, float3(1.0), border * u.uBorderA);
   return float4(c, a * mask);
 }

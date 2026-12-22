@@ -2,7 +2,12 @@
 // Shell is precached; same-origin assets are cache-first with background
 // revalidation, so a returning visit works without network (the music
 // library itself lives in IndexedDB, never in the HTTP cache).
-const CACHE = "moodwave-v5";
+//
+// CACHE is versioned per deploy: bumping it purges the previous cache on
+// activate, so a stale build's hashed chunks can never mix with a new
+// index.html (operator smoke test 2026-12-22 hit exactly that after a
+// server-side redeploy).
+const CACHE = "moodwave-v6";
 const SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icon.svg"];
 
 self.addEventListener("install", (e) => {

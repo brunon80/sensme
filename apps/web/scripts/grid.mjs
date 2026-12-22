@@ -76,11 +76,12 @@ const TOP1 = ["morning", "energetic", "mellow", "emotional", "dance", "favourite
 const BOT1 = ["shuffle", "relax", "upbeat", "lounge", "extreme", "newly"];
 if (JSON.stringify(g.top) !== JSON.stringify(TOP1)) throw new Error(`top row @07:30: ${JSON.stringify(g.top)}`);
 if (JSON.stringify(g.bottom) !== JSON.stringify(BOT1)) throw new Error(`bottom row @07:30: ${JSON.stringify(g.bottom)}`);
-ok("grid order: top morning·energetic·mellow·emotional·dance·favourites, bottom shuffle·relax·upbeat·lounge·extreme·newly");
+ok("grid order (natural rows, no swap — time-of-day above Shuffle All): top morning·energetic·mellow·emotional·dance·favourites, bottom shuffle·relax·upbeat·lounge·extreme·newly");
 
 // 2. Only one time-of-day card by default, and it follows the clock.
 const TOD = ["morning", "daytime", "evening", "night", "midnight"];
-const todShown = (x) => [...x.top, ...x.bottom].filter((e) => TOD.includes(e));
+// Row-agnostic: membership, not concatenation order.
+const todShown = (x) => TOD.filter((e) => [...x.top, ...x.bottom].includes(e));
 if (JSON.stringify(todShown(g)) !== JSON.stringify(["morning"])) throw new Error(`tod cards @07:30: ${JSON.stringify(todShown(g))}`);
 for (const [h, want] of [[1, "midnight"], [5, "morning"], [10, "daytime"], [16, "evening"], [20, "night"]]) {
   await page.clock.setFixedTime(new Date(`2026-06-01T${String(h).padStart(2, "0")}:30:00`));
@@ -107,7 +108,7 @@ await page.keyboard.press("Escape");
 g = await readGrid();
 if (JSON.stringify(todShown(g)) !== JSON.stringify(TOD)) throw new Error(`all-day tod cards: ${JSON.stringify(todShown(g))}`);
 if (JSON.stringify(g.bottom) !== JSON.stringify(BOT1)) throw new Error(`bottom row all-day: ${JSON.stringify(g.bottom)}`);
-ok("menu View Settings → All Day Channels ON (persisted across reload): all five lead the top row");
+ok("menu View Settings → All Day Channels ON (persisted across reload): all five on the grid");
 
 // 4. Selection survives a grid change (rollover keeps the same channel
 // selected when it is still on the grid).

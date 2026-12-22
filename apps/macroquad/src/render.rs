@@ -757,7 +757,12 @@ impl Renderer {
         let radius = cb::TILE_RADIUS * CANVAS_H * (g.hy * 2.0 / cb::CARD_H);
         self.tile_mat.set_uniform("uCardSize", vec2(w_px, h_px));
         self.tile_mat.set_uniform("uRadius", radius);
-        self.tile_mat.set_uniform("uBorderW", cb::BORDER_W);
+        // CSS `border: 2px` is fixed in window px: divide by the RT
+        // supersampling factor so the border keeps its PWA width on large
+        // windows instead of scaling with the scene (see `fixed_px`). The
+        // shader's AA band scales with uBorderW, so the line stays crisp.
+        self.tile_mat
+            .set_uniform("uBorderW", fixed_px(cb::BORDER_W, self.rt_scale));
         self.tile_mat.set_uniform(
             "uBorderA",
             if g.selected {
@@ -805,6 +810,11 @@ impl Renderer {
             if a <= 0.0 {
                 continue;
             }
+            // Box-shadow blur/spread are fixed in window px (like the
+            // border): scale by 1/rt_scale so the halo keeps its PWA size
+            // on large windows instead of inflating with the scene.
+            let blur = fixed_px(blur, self.rt_scale);
+            let spread = fixed_px(spread, self.rt_scale);
             let f = glow_frame(g, blur, spread);
             let (w_px, h_px) = (g.hx * 2.0 * CANVAS_H, g.hy * 2.0 * CANVAS_H);
             let radius = cb::TILE_RADIUS * CANVAS_H * (g.hy * 2.0 / cb::CARD_H);
@@ -831,11 +841,13 @@ impl Renderer {
         let size = type_::TITLE_SIZE_H * CANVAS_H;
         let name = ch.selected_entry().name();
         // CSS: `bottom: (bottomVh − 8)dvh` for the text box bottom; the
-        // box top is the draw origin. Rise 1.2dvh → 0 during fadeUp.
+        // box top is the draw origin. fadeUp: the box starts 1.2dvh BELOW
+        // its final bottom and rises into place (translateY(+1.2dvh) → 0;
+        // +y is down), same direction as the np-text fadeUp below.
         let bottom_vh = (1.0 - cb::CENTER_Y) - (2.0 * cb::CARD_H + cb::ROW_GAP) / 2.0;
         let name_bottom_vh = bottom_vh - 8.0 / 100.0;
         let rise = ch.name_rise(now);
-        let box_bottom = (1.0 - name_bottom_vh - rise) * CANVAS_H;
+        let box_bottom = (1.0 - name_bottom_vh + rise) * CANVAS_H;
         let name_w = self.measured_width(FontId::Name, size, name);
         let x = (CANVAS_W - name_w) / 2.0;
         let y = box_bottom - size * 1.2;
@@ -889,8 +901,9 @@ impl Renderer {
                 caption::BG_ALPHA
             };
             // Chip box (radius .7vmin ≈ 1.9px at this size: drawn as a
-            // plain rect, documented approximation).
-            draw_key_box(x, y_top, key_w, h, bg_a);
+            // plain rect, documented approximation). Border: CSS 1px is
+            // fixed in window px → fixed_px keeps the PWA hairline.
+            draw_key_box(x, y_top, key_w, h, bg_a, fixed_px(1.0, self.rt_scale));
             self.draw_text(
                 &self.name_font,
                 size,
@@ -1419,7 +1432,8 @@ impl Renderer {
             } else {
                 caption::BG_ALPHA
             };
-            draw_key_box(x, y_top, key_w, h, bg_a);
+            // CSS 1px border is fixed in window px → fixed_px.
+            draw_key_box(x, y_top, key_w, h, bg_a, fixed_px(1.0, self.rt_scale));
             self.draw_text(
                 &self.name_font,
                 size,
@@ -1735,16 +1749,18 @@ impl Renderer {
         );
     }
 
-    /// 1px border outline (CSS `border: 1px solid`): four thin rects —
-    /// plain corners (radius skip documented at the call sites).
+    /// Border outline (CSS `border: 1px solid` — fixed in window px, so
+    /// the stroke is `fixed_px(1.0, rt_scale)` logical px): four thin
+    /// rects — plain corners (radius skip documented at the call sites).
     fn draw_border_rect(&mut self, r: (f32, f32, f32, f32), color: Color, a: f32) {
         let (x, y, w, h) = r;
+        let t = fixed_px(1.0, self.rt_scale);
         let mut c = color;
         c.a *= a;
-        draw_rectangle(x, y, w, 1.0, c);
-        draw_rectangle(x, y + h - 1.0, w, 1.0, c);
-        draw_rectangle(x, y + 1.0, 1.0, h - 2.0, c);
-        draw_rectangle(x + w - 1.0, y + 1.0, 1.0, h - 2.0, c);
+        draw_rectangle(x, y, w, t, c);
+        draw_rectangle(x, y + h - t, w, t, c);
+        draw_rectangle(x, y + t, t, h - 2.0 * t, c);
+        draw_rectangle(x + w - t, y + t, t, h - 2.0 * t, c);
     }
 
     // ---- options menu (Phase 7) ------------------------------------------
@@ -2008,9 +2024,11 @@ fn chip_desc_baseline(y_top: f32, h: f32, size: f32) -> f32 {
 /// Rounded-rect key box (styles.css `.cap-key`: border-radius .7vmin).
 /// Fill = union of the body rect, side bars and the four corner circles
 /// (exact rounded-rect silhouette); border = the same outline stroked as
-/// a polyline. Replaces the old square-rect approximation (Phase 8
-/// comment) now that the shell renders full-screen and the corners read.
-fn draw_key_box(x: f32, y: f32, w: f32, h: f32, bg_a: f32) {
+/// a polyline. `border_w` is in logical px — CSS `border: 1px` is fixed
+/// in window px, so callers pass `fixed_px(1.0, rt_scale)`. Replaces the
+/// old square-rect approximation (Phase 8 comment) now that the shell
+/// renders full-screen and the corners read.
+fn draw_key_box(x: f32, y: f32, w: f32, h: f32, bg_a: f32, border_w: f32) {
     let r = (caption::RADIUS_VMIN * CANVAS_H.min(CANVAS_W))
         .min(w / 2.0)
         .min(h / 2.0);
@@ -2032,7 +2050,7 @@ fn draw_key_box(x: f32, y: f32, w: f32, h: f32, bg_a: f32) {
             pair[0][1],
             pair[1][0],
             pair[1][1],
-            1.0,
+            border_w,
             Color::new(1.0, 1.0, 1.0, caption::BORDER_ALPHA),
         );
     }
@@ -2239,6 +2257,21 @@ const MAX_RASTER: f32 = 1024.0;
 
 fn raster_px(size: f32, rt_scale: f32) -> u16 {
     (size * rt_scale).round().clamp(MIN_RASTER, MAX_RASTER) as u16
+}
+
+/// Logical-px width for a CSS value that is fixed in *window* pixels.
+///
+/// CSS `border-width` and `box-shadow` blur/spread do NOT scale with the
+/// viewport (`.cap-key { border: 1px }`, `.tile img { border: 2px }`,
+/// `0 0 34px 8px`), but this shell draws every stroke in 480×272 logical
+/// px that the blit scales up to the window — so a literal logical-px
+/// border reads 4–8× thicker than the PWA on large windows. Dividing by
+/// the scene RT's supersampling factor renders the value at
+/// `css_px × rt_scale` RT px ≈ `css_px` window px: the PWA hairline at
+/// any window size. `rt_scale = 1` (the frozen 480×272 baseline shots)
+/// leaves the result unchanged, so the baselines stay pixel-identical.
+fn fixed_px(css_px: f32, rt_scale: f32) -> f32 {
+    css_px / rt_scale.max(0.001)
 }
 
 /// Scene-RT supersampling cap (× the 480×272 logical screen). 6× caps
@@ -3140,6 +3173,27 @@ mod tests {
         assert_eq!(rt_dims(6.0), ((2880, 1632), (1440, 816)));
         // Degenerate scale never yields a zero-sized RT.
         assert_eq!(rt_dims(0.0), ((1, 1), (1, 1)));
+    }
+
+    /// Fixed-px hairlines (PWA parity): CSS border/shadow px do not scale
+    /// with the viewport, so strokes are divided by the RT supersampling
+    /// factor. Baseline scale 1 is the identity (frozen shots unchanged);
+    /// any other scale renders the value at `css_px` window px. Pure.
+    #[test]
+    fn fixed_px_holds_window_px_width_and_preserves_baseline() {
+        // rt_scale 1 (the frozen 480×272 baseline): exact identity.
+        assert_eq!(fixed_px(1.0, 1.0), 1.0);
+        assert_eq!(fixed_px(2.0, 1.0), 2.0);
+        // 1080p fullscreen fit ≈ 3.97: a 1-CSS-px border is a quarter
+        // logical px ≈ 1 window px (the old literal 1.0 was ≈4 px).
+        let s = 1080.0f32 / 272.0;
+        assert!((fixed_px(1.0, s) * s - 1.0).abs() < 1e-5);
+        assert!((fixed_px(2.0, s) * s - 2.0).abs() < 1e-5);
+        // The 6× cap: still ≈1 window px per CSS px.
+        assert!((fixed_px(1.0, 6.0) * 6.0 - 1.0).abs() < 1e-5);
+        // Degenerate scale is guarded: finite, positive, never NaN/Inf.
+        let z = fixed_px(1.0, 0.0);
+        assert!(z.is_finite() && z > 0.0);
     }
 
     fn crop(entry: Entry, byte: u8) -> BakedCrop {
