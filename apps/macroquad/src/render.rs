@@ -2246,13 +2246,21 @@ fn raster_px(size: f32, rt_scale: f32) -> u16 {
 /// (beyond 4× is not perceptible); the old 8× cap bounded at ~33 MB each.
 const MAX_RT_SCALE: f32 = 6.0;
 
-/// Backdrop/tile bake cap (× the 480×272 logical screen). 4× covers
-/// typical maximized windows (fit scale ≤ 4); beyond that the backdrop
-/// is mildly soft while geometry and text stay sharp (MAX_RT_SCALE 6).
-/// (The old "~133 MB of RGBA for all 16 backdrops" rationale is gone:
-/// backdrops are now baked on demand, ≤2 live — MEMORY_PERF_PLAN item
-/// 2 — so the cap bounds per-crop resolution, not total residency.)
-const MAX_BAKE_SCALE: u32 = 4;
+/// Backdrop/tile bake cap (× the 480×272 logical screen). 6× matches
+/// MAX_RT_SCALE so the backdrop texture is never magnified on the scene
+/// RT at any window size — the old 4× cap made 1440p/4K windows sample
+/// a 1920×1088 crop through a 2560×1440/2880×1632 RT, the residual half
+/// of the reported fullscreen background blur (the other half was the
+/// 960×540 source assets, now synced to the web shell's 1400–2800 px
+/// photos). Memory: one live crop is 2880×1632×4 ≈ 18.8 MB on the GPU
+/// plus its CPU `bake_cache` mirror; the visible + crossfade-target pair
+/// peaks at ~37.7 MB during a channel switch and ~18.8 MB steady (slot B
+/// shares slot A's handle outside fades). Tiles keep the independent 4×
+/// cap (`tile_factor`), so the 16-tile set is unchanged. (The old
+/// "~133 MB of RGBA for all 16 backdrops" rationale is gone: backdrops
+/// are baked on demand, ≤2 live — MEMORY_PERF_PLAN item 2 — so the cap
+/// bounds per-crop resolution, not total residency.)
+const MAX_BAKE_SCALE: u32 = 6;
 
 /// Render-target dimensions for a scene-RT supersampling factor
 /// `rt_scale`: `((scene_w, scene_h), (refl_w, refl_h))`.
