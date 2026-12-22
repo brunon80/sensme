@@ -23,6 +23,17 @@ mod picker;
 mod playback;
 mod settings;
 
+// OS desktop-shell integration (media session + tray icon). The platform
+// implementations hang off `shell`; the X11 window helper is Linux-only.
+pub mod shell;
+#[cfg(windows)]
+pub mod win_hwnd;
+#[cfg(target_os = "linux")]
+pub mod x11win;
+// Single-instance lock (named mutex on Windows, flock on Linux): the
+// second launch foregrounds the running one instead of opening a duplicate.
+pub mod single_instance;
+
 pub use model::{
     default_data_dir, entry_channel_index, fallback_queue, ClassifiedTrack, EngineCommand,
     EngineEvent, EngineStatus, LibrarySnapshot, QueueEntry, N_CHANNELS,
@@ -30,6 +41,15 @@ pub use model::{
 pub use picker::spawn_pick_folder;
 pub use playback::Playback;
 pub use settings::PersistedSettings;
+pub use shell::{
+    DesktopIntegration, MediaCommand, MediaUpdate, ShellCommand, TrackInfo, TransportState,
+};
+
+/// The window title, shared by `window_conf` (macroquad) and the Linux
+/// close-to-tray window lookup (X11 finds the window by this exact title —
+/// miniquad sets only `_NET_WM_NAME`). Single source of truth: changing it
+/// here changes both.
+pub const WINDOW_TITLE: &str = "SensMe Macroquad PoC — Channels + Now Playing (Phase 6)";
 
 /// Track id → embedded album-art bytes, fetched on demand from the engine
 /// worker (`EngineCommand::ArtworkFor` → `EngineEvent::Artwork`) and
@@ -298,6 +318,12 @@ impl AppCore {
         if let Err(e) = settings::save(&self.data_dir, &self.settings) {
             eprintln!("settings save: {e}");
         }
+    }
+
+    /// The user-data directory (`settings.json`, `library.db`, and the
+    /// MPRIS album-art cache live here).
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
     }
 
     /// Clean shutdown: cancel any running analysis, tell the worker to stop,

@@ -28,13 +28,17 @@ pub enum Page {
 
 /// Settings mirrored from production `Settings` (App.tsx defaults:
 /// showClock true, showCaptions true, dynamicNormalizer true,
-/// allDayChannels false).
+/// allDayChannels false, closeToTray false).
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
     pub show_clock: bool,
     pub show_captions: bool,
     pub dynamic_normalizer: bool,
     pub all_day_channels: bool,
+    /// Close-to-tray (View Settings): closing the window hides it instead of
+    /// quitting — playback continues and the tray icon offers Open/Close.
+    /// Native-shell addition (the web PWA has no tray concept); persisted.
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +48,7 @@ impl Default for Settings {
             show_captions: true,
             dynamic_normalizer: true,
             all_day_channels: false,
+            close_to_tray: false,
         }
     }
 }
@@ -74,6 +79,9 @@ pub enum SettingKey {
     Captions,
     AllDay,
     Normalizer,
+    /// Close-to-tray (View Settings): hide-to-tray on window close instead
+    /// of quit. Native-shell addition.
+    CloseToTray,
 }
 
 /// One rendered row: label, optional note, action.
@@ -130,6 +138,14 @@ pub fn items(page: Page, s: &Settings) -> Vec<Item> {
                 &format!("All Day Channels: {}", on(s.all_day_channels)),
                 "",
                 Action::Toggle(SettingKey::AllDay),
+            ),
+            // Native-shell addition (documented in docs/UI_SPEC.md §3): the
+            // web PWA has no tray concept; on the desktop shells this keeps
+            // the app playing when the window is closed.
+            it(
+                &format!("Close to tray: {}", on(s.close_to_tray)),
+                "",
+                Action::Toggle(SettingKey::CloseToTray),
             ),
             it("Back", "", Action::Go(Page::Root)),
         ],
@@ -325,6 +341,31 @@ mod tests {
         assert_eq!(a, Action::Toggle(SettingKey::Clock));
         s.show_clock = !s.show_clock;
         assert_eq!(items(Page::View, &s)[0].label, "Time and Battery: OFF");
+        assert_eq!(st.page, Page::View);
+    }
+
+    /// Close-to-tray (View Settings): the fourth toggle, OFF by default,
+    /// labelled like its siblings and mapping to its own setting key.
+    #[test]
+    fn close_to_tray_item_lives_on_the_view_page() {
+        let s = Settings::default();
+        let it = items(Page::View, &s);
+        assert_eq!(it.len(), 5);
+        assert_eq!(it[3].label, "Close to tray: OFF");
+        assert_eq!(it[3].action, Action::Toggle(SettingKey::CloseToTray));
+        assert_eq!(it[4].label, "Back");
+        let mut s = s;
+        s.close_to_tray = true;
+        assert_eq!(items(Page::View, &s)[3].label, "Close to tray: ON");
+        // Activating it keeps the user on the page (toggle semantics).
+        let mut st = OptionsState::default();
+        st.open(0.0);
+        st.page = Page::View;
+        st.sel = 3;
+        assert_eq!(
+            st.activate(&s),
+            Some(Action::Toggle(SettingKey::CloseToTray))
+        );
         assert_eq!(st.page, Page::View);
     }
 

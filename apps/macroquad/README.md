@@ -34,6 +34,14 @@ Post-integration verified state (2026-12-21, WSL2 Linux, llvmpipe):
   passed in the standalone era (Phase 5/9); the import flow was exercised on
   Windows builds. Metal runtime still NOT TESTED (no macOS).
 
+Desktop shell integration added 2026-12-22 (media session + tray +
+close-to-tray; see the section below): Linux side verified green in-workspace
+(178 shell tests, clippy `-D warnings`, fmt); the Windows-only modules are
+type-checked against `windows` 0.54 for `x86_64-pc-windows-gnu` via a scratch
+harness (the workspace itself cannot cross-build here — rusqlite's bundled C
+has no mingw toolchain on this host), so the native Windows runtime check
+remains with the Windows build loop (`check_win.bat`).
+
 ## Build & run
 
 All commands below assume the CWD is `apps/macroquad/` — the shell's
@@ -112,6 +120,59 @@ picker needs an XDG portal backend or `zenity` on Linux (Windows/macOS use
 the native dialogs; without a backend the picker honestly reports "no
 selection" instead of faking one).
 
+## Desktop shell integration (media session + tray + close-to-tray)
+
+The native twin of the web shell's Media Session integration
+(`apps/web/src/engine/mediaSession.ts`, ADR-017): the OS now-playing surface
+shows the current track + album art and hardware media keys drive playback.
+
+- **Windows** — System Media Transport Controls (SMTC): the Win10/11 media
+  flyout (title/artist/album, async album art via the
+  `InMemoryRandomAccessStream` store path, play/pause/next/previous/stop,
+  scrub bar) + hardware media keys. Tray icon: `Shell_NotifyIcon` with the
+  Moodwave web mark (the exe's embedded resource ID 1 — the same `app.ico`
+  the Explorer icon uses), registered **version-4**: the Windows 11 (XAML)
+  taskbar only delivers mouse callbacks to version-4 icons, so a legacy
+  registration would render the icon but never see a right-click.
+- **Linux** — MPRIS2 on the D-Bus session bus
+  (`org.mpris.MediaPlayer2.Moodwave`): the freedesktop standard every desktop
+  media surface speaks (KDE/GNOME overlays, media keys, media applets);
+  album art is published as a `file://` URI cached under
+  `<data dir>/media-art/`. Tray icon: StatusNotifierItem (the same app mark,
+  embedded at build time).
+- **macOS / other** — no native surface yet: one honest stderr note at boot,
+  every call a no-op; the in-app transport keeps working.
+
+**Close to tray** (Options → View Settings → "Close to tray", default OFF,
+persisted): closing the window hides it — playback, the render loop and the
+media session keep running. Left-clicking the tray icon restores the window;
+right-click → **Open Moodwave** / **Close Moodwave** (Close quits for real,
+tearing the surfaces down first). Platform honesty: a Wayland session cannot
+hide another client's surface (no protocol exists, and the shell's Wayland
+backend destroys on close), so there the option persists but closing quits as
+usual, reported on stderr; the default X11 backend (WSLg's XWayland included)
+works. Without a session bus / tray host (bare WSL shell, headless host) the
+respective surface degrades to a one-time stderr note — never a fake.
+
+Threading: each surface runs on a dedicated thread (Windows: WinRT STA + a
+hidden message-pump window SMTC binds to; Linux: a small tokio runtime on a
+D-Bus thread), talking to the render loop over `mpsc` channels — commands
+(polled once per frame) and diff-based state updates (track/state changes +
+a 500 ms playhead ticker), the same worker/channel pattern as the folder
+picker. Dependencies are target-gated and add no new crate versions:
+`windows` 0.54 (already compiled into the Windows tree via cpal's WASAPI
+backend — only features added) and `zbus` 5 (already in the tree via
+rfd/ashpd) + `ksni` 0.3 (Unlicense; the pure-Rust SNI client — chosen over
+`tray-icon`, which drags in GTK/C). No new system dependencies on any
+platform.
+
+**Single instance**: launching the app again does not open a duplicate —
+the running window is foregrounded (shown if it was hidden to tray) and the
+second process exits before the engine/audio boot. Windows: a named mutex
+(released by the OS on crash/kill, so a dead instance never blocks a
+relaunch); Linux: `flock` on `<data dir>/instance.lock` (per-data-dir, so
+the input probe's scratch `MOODWAVE_DATA_DIR` is unaffected).
+
 ## Validation tooling (`tools/`)
 
 - `x_input_probe.py` — Linux runtime input validation (see Status above).
@@ -137,10 +198,17 @@ selection" instead of faking one).
   rebuilds, textures, scene-RT + blit), `snapshot` (JSON diagnostics),
   `appcore/` (integration layer: typed engine contracts, worker thread that
   owns the single `Library` connection, settings/favourites persistence,
-  isolated playback, native folder picker on its own `rfd`+tokio thread),
+  isolated playback, native folder picker on its own `rfd`+tokio thread,
+  and the OS desktop-shell integration — `appcore/shell.rs` facade with the
+  Windows SMTC/tray (`shell/`) and Linux MPRIS/StatusNotifierItem
+  (`shell/`) surfaces plus the platform window hide/show helpers
+  (`x11win`, `win_hwnd`)),
   `main` (window, screen state machine, shot/bench modes).
 - `assets/` — channel backdrops (JPEG, re-encoded for the 480×272 canvas),
-  the daytime backdrop (`bg_day.png`), test covers (`covers/` — dev-only
+  the daytime backdrop (`bg_day.png`), the app mark (`icon.png` — a copy of
+  the Moodwave web mark `apps/web/public/icons/icon-512.png`, embedded for
+  the Linux tray icon; provenance: `docs/UI_REFERENCES/PROVENANCE.md`), test
+  covers (`covers/` — dev-only
   fixtures, not shipped by the installer; tracks without embedded art draw
   the synthesized placeholder, `src/placeholder.rs`), Source Sans 3 fonts
   (SIL OFL), placeholder glyph layers (`placeholder/`, embedded into the

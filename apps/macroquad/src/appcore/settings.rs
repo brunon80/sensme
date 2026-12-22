@@ -20,6 +20,12 @@ pub struct PersistedSettings {
     pub show_captions: bool,
     pub dynamic_normalizer: bool,
     pub all_day_channels: bool,
+    /// Close-to-tray (View Settings): closing the window hides it instead of
+    /// quitting — playback continues, and the tray icon's right-click menu
+    /// ("Open Moodwave" / "Close Moodwave") brings the window back or quits
+    /// the app for real. Desktop surfaces only (Windows tray / Linux SNI);
+    /// on other platforms the toggle persists but stays inert.
+    pub close_to_tray: bool,
     /// Absolute path of the user-selected music library (empty = unset).
     pub music_dir: String,
     /// Track ids flagged as favourites (Now-Playing `F`). App-level, not the
@@ -41,6 +47,7 @@ impl Default for PersistedSettings {
             show_captions: true,
             dynamic_normalizer: true,
             all_day_channels: false,
+            close_to_tray: false,
             music_dir: String::new(),
             favourites: Vec::new(),
             channel_orders: HashMap::new(),
@@ -105,6 +112,7 @@ mod tests {
         let s = PersistedSettings {
             show_clock: false,
             all_day_channels: true,
+            close_to_tray: true,
             music_dir: "/music".into(),
             favourites: vec![3, 7],
             channel_orders: orders,
@@ -114,6 +122,7 @@ mod tests {
         let back = load(&dir);
         assert!(!back.show_clock);
         assert!(back.all_day_channels);
+        assert!(back.close_to_tray);
         assert_eq!(back.music_dir, "/music");
         assert_eq!(back.favourites, vec![3, 7]);
         assert_eq!(
@@ -130,6 +139,10 @@ mod tests {
         let s = load(&dir);
         assert!(s.show_clock && s.show_captions && s.dynamic_normalizer);
         assert!(!s.all_day_channels);
+        assert!(
+            !s.close_to_tray,
+            "close-to-tray defaults to OFF (X quits, like the web shell)"
+        );
         assert!(s.favourites.is_empty());
         assert!(s.channel_orders.is_empty());
     }
@@ -151,6 +164,9 @@ mod tests {
         assert_eq!(s.music_dir, "/m");
         assert_eq!(s.favourites, vec![1]);
         assert!(s.channel_orders.is_empty());
+        // The same legacy path covers settings written before `close_to_tray`
+        // existed: the key is absent, the field defaults to OFF.
+        assert!(!s.close_to_tray);
         let _ = fs::remove_dir_all(&dir);
     }
 

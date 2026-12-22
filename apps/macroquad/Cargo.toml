@@ -58,7 +58,14 @@ rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "t
 # API panics outside a runtime — verified on a portal-less WSLg host). Only
 # the picker thread uses it; the features are the minimal set the runtime
 # builder needs (rt + io/time drivers).
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+#
+# `sync` is required by the desktop shell's channel types (mpsc), used on
+# EVERY platform (Windows SMTC/tray threads, Linux D-Bus thread). On Linux
+# it arrived transitively via zbus's tokio feature, but zbus is Linux-only —
+# so Windows compiled `tokio::sync` as "configured out" and the shell's
+# mpsc imports failed. Declared directly so the feature is present on all
+# targets regardless of which optional deps are active.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
 
 # Channel tile/backdrop photos are JPEG (production
 # `apps/web/public/bg/*.jpg`); macroquad's own `image` dependency is
@@ -78,6 +85,52 @@ image = { version = "0.24", default-features = false, features = ["jpeg", "png"]
 # kernel32), so libc is not needed there (Phase 5).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Linux desktop integration: the OS media session (MPRIS2 — now-playing
+# metadata in the desktop media overlays, hardware media keys drive playback)
+# and the StatusNotifierItem tray icon (close-to-tray).
+#
+# Justification (AGENTS.md §2): both are pure-Rust D-Bus stacks over zbus,
+# which is ALREADY compiled into this tree (rfd's xdg-portal backend →
+# ashpd → zbus 5.x — same crate version, no new download) and tokio 1.x is
+# already a direct dependency. `ksni` (Unlicense, actively maintained) is the
+# SNI + com.canonical.dbusmenu implementation — hand-rolling the recursive
+# dbusmenu layout encoding is not worth it; MPRIS itself is implemented
+# directly on zbus (no second MPRIS crate: the candidates pull a second
+# zbus major or are stale). Target-gated: Windows/macOS hosts never compile
+# or download them.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", features = ["tokio"] }
+ksni = "0.3"
+
+# Windows desktop integration: System Media Transport Controls (the media
+# flyout on Windows 10/11 — now-playing metadata, album art, hardware media
+# keys) and the tray icon (Shell_NotifyIcon).
+#
+# Justification (AGENTS.md §2): the `windows` crate is pure-Rust metadata
+# bindings (zero C, zero new runtime code) and is ALREADY compiled into the
+# Windows build tree via cpal's WASAPI backend — same version 0.54, only the
+# features below are added, so no new crate is downloaded or linked. Hand-
+# written COM vtables for SMTC + the async thumbnail stream would be ~600
+# lines of unsafe with no benefit. Target-gated: Linux/macOS hosts never
+# compile it. `Win32_System_Threading` (+ `Win32_Security`, whose
+# SECURITY_ATTRIBUTES the mutex signature references) adds `CreateMutexW` —
+# the named mutex behind the single-instance check (the second launch
+# foregrounds the running one instead of opening a duplicate player).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.54", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Foundation",
+    "Media",
+    "Storage_Streams",
+] }
 
 # Windows exe resource embedding: the installer/desktop shortcut/taskbar show
 # the Moodwave web mark (installer/app.ico; see build.rs). Build-only —

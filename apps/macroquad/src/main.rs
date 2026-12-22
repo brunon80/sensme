@@ -71,6 +71,100 @@ use render::Renderer;
 use scene::Scene;
 use tokens::{motion, CANVAS_H, CANVAS_W};
 
+// OS desktop-shell integration (media session + tray + close-to-tray window
+// state). The platform window helpers are target-gated inside appcore.
+use appcore::{DesktopIntegration, MediaCommand, MediaUpdate, ShellCommand, TransportState};
+
+/// Whether this session can actually hide-to-tray: the Windows tray and the
+/// X11 path can; a Wayland session cannot (no protocol exists for an external
+/// client to unmap another client's surface, and the shell's Wayland backend
+/// destroys the surface on close), nor can any other platform yet. The
+/// toggle persists regardless; the effect is platform-honest.
+fn close_to_tray_supported() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // `SENSME_POC_WAYLAND=1` selects miniquad's Wayland backend (see
+        // window_conf); the default is X11 (WSLg's XWayland included).
+        std::env::var_os("SENSME_POC_WAYLAND").is_none()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Close-to-tray window state (render thread only): whether the window is
+/// hidden, plus the platform handle cache (the macroquad window / its X11
+/// window, found by title on first use).
+struct WindowState {
+    hidden: bool,
+    #[cfg(target_os = "linux")]
+    x11: Option<appcore::x11win::X11Window>,
+    #[cfg(windows)]
+    hwnd: Option<windows::Win32::Foundation::HWND>,
+}
+
+impl WindowState {
+    fn new() -> Self {
+        WindowState {
+            hidden: false,
+            #[cfg(target_os = "linux")]
+            x11: None,
+            #[cfg(windows)]
+            hwnd: None,
+        }
+    }
+
+    /// Hide the window (close-to-tray): playback and the render loop keep
+    /// running; the tray offers the way back.
+    fn hide(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.x11.is_none() {
+                self.x11 = appcore::x11win::X11Window::find(appcore::WINDOW_TITLE);
+            }
+            if let Some(w) = &self.x11 {
+                w.hide();
+            }
+        }
+        #[cfg(windows)]
+        {
+            if self.hwnd.is_none() {
+                self.hwnd = appcore::win_hwnd::main_hwnd();
+            }
+            if let Some(h) = self.hwnd {
+                appcore::win_hwnd::hide(h);
+            }
+        }
+    }
+
+    /// Show the window again (tray restore / option turned off while hidden).
+    fn show(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.x11.is_none() {
+                self.x11 = appcore::x11win::X11Window::find(appcore::WINDOW_TITLE);
+            }
+            if let Some(w) = &self.x11 {
+                w.show();
+            }
+        }
+        #[cfg(windows)]
+        {
+            if self.hwnd.is_none() {
+                self.hwnd = appcore::win_hwnd::main_hwnd();
+            }
+            if let Some(h) = self.hwnd {
+                appcore::win_hwnd::show(h);
+            }
+        }
+    }
+}
+
 const QUEUE_LEN: usize = 6;
 const ASPECT: f32 = CANVAS_W / CANVAS_H;
 /// Pinned water time for deterministic shots (seconds).
@@ -175,8 +269,21 @@ fn window_conf() -> Conf {
     let deterministic = args
         .iter()
         .any(|a| a == "--shot" || a == "--bench" || a == "--glinfo");
+    // Single instance, checked HERE — before any window exists: the
+    // macroquad wrapper calls conf before opening the display, so a
+    // duplicate foregrounds the running window (shown if it was hidden to
+    // tray) and exits with no window of its own (no black flash). The
+    // check used to live in the body, which the wrapper reaches only after
+    // the window was already shown. Deterministic capture modes are
+    // exempt: parallel --shot runs must not collide over the lock.
+    if !deterministic
+        && appcore::single_instance::acquire() == appcore::single_instance::InstanceCheck::Existing
+    {
+        eprintln!("moodwave: another instance is running — foregrounded it");
+        std::process::exit(0);
+    }
     Conf {
-        window_title: "SensMe Macroquad PoC — Channels + Now Playing (Phase 6)".to_string(),
+        window_title: appcore::WINDOW_TITLE.to_string(),
         window_width: CANVAS_W as i32,
         window_height: CANVAS_H as i32,
         // Phase 6: resizable window; the 480×272 logical scene is
@@ -717,6 +824,20 @@ impl App {
         true
     }
 
+    /// Immediate backward skip (media `previoustrack`; web parity: App.tsx
+    /// `prev` → `playAt(prev)` — the two-step L/R staging is the on-screen
+    /// UX only). `false` at the queue head: the caller leaves the transport
+    /// alone (web parity — no loop, no stop).
+    fn advance_to_prev(&mut self) -> bool {
+        if self.scene.pos == 0 {
+            return false;
+        }
+        // Stage + confirm in one step (same reason as `advance_to_next`).
+        self.scene.pending = Some(self.scene.pos - 1);
+        self.scene.confirm(self.sim_t);
+        true
+    }
+
     /// Engine status → web `UpdateState` (App.tsx) + the boot-phase gate.
     /// Scanning/Analyzing open the first-run card (empty screen) or the
     /// corner indicator (elsewhere); Error events fold into the failure
@@ -865,6 +986,9 @@ async fn main() {
     // the engine worker (library scan/analyze/classify), persisted settings,
     // and the isolated playback component. Shot/bench/glinfo modes never
     // reach this point: their output stays deterministic and engine-free.
+    //
+    // (The single-instance check lives in `window_conf` — it runs before
+    // any window exists; see there.)
     let cli_music = args
         .iter()
         .position(|a| a == "--music")
@@ -878,9 +1002,23 @@ async fn main() {
     app.settings.show_captions = core.settings.show_captions;
     app.settings.dynamic_normalizer = core.settings.dynamic_normalizer;
     app.settings.all_day_channels = core.settings.all_day_channels;
+    app.settings.close_to_tray = core.settings.close_to_tray;
     if core.settings.all_day_channels {
         app.ch = ChannelState::new(true, app.hour);
     }
+    // OS desktop surfaces (web parity: the Media Session API of
+    // apps/web/src/engine/mediaSession.ts): the media session always runs
+    // in interactive mode; the tray icon exists only while close-to-tray is
+    // ON and the session supports hiding windows.
+    let tray_supported = app.settings.close_to_tray && close_to_tray_supported();
+    let mut desktop = DesktopIntegration::spawn(core.data_dir(), tray_supported);
+    if tray_supported {
+        // Arm the close interception once (macroquad's prevent_quit is
+        // one-way): window closes hide to tray instead of quitting.
+        prevent_quit();
+    }
+    let mut win = WindowState::new();
+    let mut media_sync = MediaSync::default();
     // Web-parity boot: the backdrop starts on the time-of-day photo (the
     // web shell's boot screen), not the pinned Daytime bake.
     if app.backdrop != Entry::Daytime {
@@ -987,6 +1125,30 @@ async fn main() {
         // completion lands the fresh library from the empty screen on
         // now-playing.
         app.sync_engine_status(&mut core);
+        // OS shell commands (media keys, tray menu, MPRIS Raise/Quit):
+        // drain non-blocking, exactly like the folder-picker result.
+        for cmd in desktop.poll_commands() {
+            apply_shell_command(&mut app, &mut core, &mut desktop, &mut win, cmd);
+        }
+        // Window close request (X button / Alt+F4). With close-to-tray ON
+        // the window hides and playback continues; otherwise this is the
+        // real quit. `is_quit_requested` is a per-frame edge (macroquad
+        // clears it every frame), so this fires exactly once per request.
+        if is_quit_requested() {
+            if app.settings.close_to_tray && close_to_tray_supported() {
+                win.hide();
+                win.hidden = true;
+                // Automation seam: the hide decision (probes read stderr).
+                eprintln!("tray: window hidden to tray (playback continues)");
+            } else {
+                quit_app(&mut desktop);
+            }
+        }
+        // Media session sync (web parity: the Media Session publisher):
+        // diff-based track/state updates + the throttled playhead ticker.
+        for u in media_updates(&app, &core, &mut media_sync, app.sim_t) {
+            desktop.publish(u);
+        }
         // Playback ended naturally: advance to the next track and keep
         // playing (web parity: `ended` → playAt(next)); at the end of the
         // queue the transport stops — it does not loop. The track-change
@@ -1222,7 +1384,16 @@ async fn main() {
         }
 
         if menu_open {
-            handle_menu_input(&mut app, &mut core, &renderer, lx, ly, in_scene);
+            handle_menu_input(
+                &mut app,
+                &mut core,
+                &mut desktop,
+                &mut win,
+                &renderer,
+                lx,
+                ly,
+                in_scene,
+            );
         } else {
             // △/O opens the menu (App.tsx: `runAction("menu")` from any
             // screen; production has no O-toggle — Esc/✕ closes).
@@ -1515,6 +1686,172 @@ fn normalizer_gain_for(t: &QueueEntry, settings: &MenuSettings) -> f32 {
     }
 }
 
+// ---- OS media session (web parity: apps/web/src/engine/mediaSession.ts) ---
+
+/// Diff state of the media-session publisher: only facts that CHANGED are
+/// sent to the OS surfaces (SMTC / MPRIS), so the per-frame sync is cheap
+/// and never spams.
+#[derive(Default)]
+struct MediaSync {
+    /// Last published `(track id, has-artwork)` — the art presence is part
+    /// of the key: art lands asynchronously after the track starts, and the
+    /// OS surface re-publishes when it arrives.
+    last_track: Option<(u64, bool)>,
+    last_state: Option<TransportState>,
+    /// Sim-time (ms) of the last position publish (500 ms ticker).
+    last_pos_emit: f64,
+}
+
+/// The position ticker interval (ms) — the OS scrub UIs follow along at this
+/// cadence (the web shell's `updatePositionState` is called from its player
+/// tick; 500 ms keeps D-Bus/COM traffic negligible).
+const POS_TICK_MS: f64 = 500.0;
+
+/// Compute the media updates for this frame (pure — unit-tested): the
+/// current track (when it changed, art included), the transport state
+/// (playing / paused / stopped) and — while playing — the throttled
+/// playhead position.
+fn media_updates(app: &App, core: &AppCore, sync: &mut MediaSync, now_ms: f64) -> Vec<MediaUpdate> {
+    let mut out = Vec::new();
+    // The current track (live queue only; an empty path means no real file —
+    // shot-mode fallbacks never reach here, but stay honest if they do).
+    let track = current_entry(app).filter(|t| !t.path.is_empty());
+    let key = track.map(|t| (t.id, core.artwork.contains_key(&t.id)));
+    if key != sync.last_track {
+        sync.last_track = key;
+        match track {
+            Some(t) => out.push(MediaUpdate::Track(build_track_info(
+                t,
+                core.artwork.get(&t.id),
+            ))),
+            None => out.push(MediaUpdate::Clear),
+        }
+    }
+    // Transport, sink-first: nothing loaded means stopped (end of queue,
+    // stop, wipe) — the UI flag alone must never claim "playing" (`NpView`
+    // boots in the PSP-style active state before any sink exists). A loaded
+    // sink is playing or paused per the transport flag.
+    let state = if core.playback.current_path.is_none() {
+        TransportState::Stopped
+    } else if app.npv.playing {
+        TransportState::Playing
+    } else {
+        TransportState::Paused
+    };
+    if Some(state) != sync.last_state {
+        sync.last_state = Some(state);
+        out.push(MediaUpdate::Transport(state));
+    }
+    // Playhead ticker (throttled): only while actually playing.
+    if state == TransportState::Playing && now_ms - sync.last_pos_emit >= POS_TICK_MS {
+        sync.last_pos_emit = now_ms;
+        if let Some(ms) = core.playback.position_ms() {
+            out.push(MediaUpdate::PositionMs(ms));
+        }
+    }
+    out
+}
+
+/// Build the OS-facing track info: the web shell's title fallback
+/// (`rec.title || rec.name` without extension) and the resident artwork when
+/// the worker has delivered it (on-demand art — [`AppCore::artwork`]).
+fn build_track_info(t: &QueueEntry, art: Option<&std::sync::Arc<[u8]>>) -> appcore::TrackInfo {
+    let title = if t.title.is_empty() {
+        Path::new(&t.path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        t.title.clone()
+    };
+    appcore::TrackInfo {
+        id: t.id,
+        title,
+        artist: t.artist.clone(),
+        album: t.album.clone(),
+        duration_ms: t.duration_ms,
+        art: art.cloned(),
+    }
+}
+
+/// Apply one command from an OS surface (media keys, tray menu, MPRIS
+/// `Raise`/`Quit`). The media actions mirror the on-screen controls exactly:
+/// Play resumes the paused sink or starts the current track, Pause stops it,
+/// Next/Previous stage the queue step (playback follows through the existing
+/// position-change logic), Stop halts, SeekTo moves the playhead.
+fn apply_shell_command(
+    app: &mut App,
+    core: &mut AppCore,
+    desktop: &mut DesktopIntegration,
+    win: &mut WindowState,
+    cmd: ShellCommand,
+) {
+    match cmd {
+        ShellCommand::Media(c) => match c {
+            MediaCommand::Play => {
+                if !app.npv.playing {
+                    start_or_resume(app, core);
+                }
+            }
+            MediaCommand::Pause => {
+                if app.npv.playing {
+                    core.playback.pause();
+                    app.npv.playing = false;
+                }
+            }
+            MediaCommand::PlayPause => toggle_np_playback(app, core),
+            MediaCommand::Next => {
+                // Hardware next = skip NOW + transport on (web parity:
+                // mediaSession `nexttrack` → App.tsx `playAt(next)` —
+                // immediate and always plays). The two-step L/R staging is
+                // the on-screen UX only. The per-frame track-change block
+                // starts the new track once `playing` is on. At the queue
+                // end: no-op (web parity — nothing stops).
+                if app.advance_to_next() {
+                    app.npv.note_action(app.sim_t);
+                    app.npv.playing = true;
+                }
+            }
+            MediaCommand::Previous => {
+                // Same immediate semantics backward; queue head: no-op.
+                if app.advance_to_prev() {
+                    app.npv.note_action(app.sim_t);
+                    app.npv.playing = true;
+                }
+            }
+            MediaCommand::Stop => {
+                core.playback.stop();
+                app.npv.playing = false;
+            }
+            MediaCommand::SeekTo(ms) => {
+                if core.playback.try_seek(std::time::Duration::from_millis(ms)) {
+                    desktop.publish(MediaUpdate::Seeked(ms));
+                }
+            }
+        },
+        ShellCommand::ShowWindow => {
+            let was_hidden = win.hidden;
+            win.show();
+            win.hidden = false;
+            if was_hidden {
+                // Automation seam: the restore decision (probes read stderr).
+                eprintln!("tray: window restored");
+            }
+        }
+        ShellCommand::Quit => quit_app(desktop),
+    }
+}
+
+/// The real quit (tray "Close Moodwave", MPRIS `Quit`, or a window close
+/// while close-to-tray is OFF): tear the OS surfaces down first (they own
+/// the tray icon and the media session), then order the window closed —
+/// miniquad's loop checks `quit_ordered` every iteration on every platform,
+/// and `AppCore::drop` finalizes the engine afterwards.
+fn quit_app(desktop: &mut DesktopIntegration) {
+    desktop.shutdown();
+    macroquad::miniquad::window::order_quit();
+}
+
 /// Prefetch the album art for every card the scene draws — the outgoing
 /// card, all visible slots, and the next one entering (`Scene::
 /// prefetch_indices`, derived from the live (pos, pending) pair and the
@@ -1564,6 +1901,14 @@ fn toggle_np_playback(app: &mut App, core: &mut AppCore) {
         app.npv.playing = false;
         return;
     }
+    start_or_resume(app, core);
+}
+
+/// Start — or resume — playback of the current track. Shared by the
+/// `[Space]` chip, the OS media Play button (hardware keys / flyout) and
+/// the boot landing: a paused sink of the SAME track resumes in place;
+/// anything else (a new track, a drained sink) starts fresh.
+fn start_or_resume(app: &mut App, core: &mut AppCore) {
     let same = current_entry(app)
         .map(|t| core.playback.current_path.as_deref() == Some(t.path.as_str()))
         .unwrap_or(false);
@@ -1642,10 +1987,15 @@ fn press_np_chip(app: &mut App, core: &mut AppCore, i: usize) {
 /// Menu input routing while the menu owns the screen (App.tsx: only
 /// `back` reaches the dispatcher; menu items are buttons). Keyboard
 /// navigation is a PoC decision (PSP D-pad semantics); Esc/✕ close is
-/// production-confirmed.
+/// production-confirmed. The arg count is what the two screens share:
+/// UI state, the engine facade, the OS-shell facade, the window-visibility
+/// state, the renderer (hit rects) and the pointer context.
+#[allow(clippy::too_many_arguments)]
 fn handle_menu_input(
     app: &mut App,
     core: &mut AppCore,
+    desktop: &mut DesktopIntegration,
+    win: &mut WindowState,
     renderer: &Renderer,
     lx: f32,
     ly: f32,
@@ -1666,7 +2016,7 @@ fn handle_menu_input(
     }
     if is_key_pressed(KeyCode::Enter) {
         let a = app.options.activate(&app.settings);
-        apply_action(app, core, a);
+        apply_action(app, core, desktop, win, a);
     }
     // Button semantics on release (Options.tsx onClick): row → activate,
     // scrim (outside the panel) → close, panel background → ignore.
@@ -1677,7 +2027,7 @@ fn handle_menu_input(
             .position(|&(x, y, w, h)| lx >= x && lx < x + w && ly >= y && ly < y + h)
         {
             let a = app.options.click(i, &app.settings);
-            apply_action(app, core, a);
+            apply_action(app, core, desktop, win, a);
         } else if !(lx >= panel.0
             && lx < panel.0 + panel.2
             && ly >= panel.1
@@ -1691,8 +2041,15 @@ fn handle_menu_input(
 /// Apply a menu action's side effects (page navigation already happened
 /// in the state machine). Phase 9: setting toggles persist; the library
 /// actions the engine supports are real commands to the worker; the rest
-/// stay faithful no-ops.
-fn apply_action(app: &mut App, core: &mut AppCore, a: Option<Action>) {
+/// stay faithful no-ops. Close-to-tray also drives the OS surfaces (tray
+/// icon lifecycle + window visibility).
+fn apply_action(
+    app: &mut App,
+    core: &mut AppCore,
+    desktop: &mut DesktopIntegration,
+    win: &mut WindowState,
+    a: Option<Action>,
+) {
     let Some(a) = a else { return };
     match a {
         Action::Toggle(k) => {
@@ -1715,11 +2072,15 @@ fn apply_action(app: &mut App, core: &mut AppCore, a: Option<Action>) {
                     app.ch.sel = sel.min(app.ch.grid.len() - 1);
                     app.ch.set_counts(core.counts());
                 }
+                SettingKey::CloseToTray => {
+                    app.settings.close_to_tray = !app.settings.close_to_tray;
+                }
             }
             core.settings.show_clock = app.settings.show_clock;
             core.settings.show_captions = app.settings.show_captions;
             core.settings.dynamic_normalizer = app.settings.dynamic_normalizer;
             core.settings.all_day_channels = app.settings.all_day_channels;
+            core.settings.close_to_tray = app.settings.close_to_tray;
             core.persist_settings();
             // Dynamic Normalizer (ADR-018): the toggle is LIVE — re-apply
             // the gain to the playing track (it glides over the PSP ramp
@@ -1731,6 +2092,10 @@ fn apply_action(app: &mut App, core: &mut AppCore, a: Option<Action>) {
                     .map(|t| normalizer_gain_for(t, &app.settings))
                     .unwrap_or(1.0);
                 core.playback.set_gain(gain);
+            }
+            // Close-to-tray: tray icon lifecycle + window visibility.
+            if matches!(k, SettingKey::CloseToTray) {
+                apply_close_to_tray(app, desktop, win);
             }
         }
         Action::Scan => core.request_scan(),
@@ -1764,6 +2129,32 @@ fn apply_action(app: &mut App, core: &mut AppCore, a: Option<Action>) {
         }
         Action::ClearFavourites => core.clear_favourites(),
         Action::Go(_) | Action::Noop => {}
+    }
+}
+
+/// Apply the close-to-tray toggle: start/stop the tray icon (platform-
+/// honest — a Wayland session cannot hide windows, and other platforms have
+/// no surface yet; the option persists either way) and restore the window
+/// when the option turns OFF while hidden — otherwise the app would be
+/// unreachable (no tray left to bring it back).
+fn apply_close_to_tray(app: &App, desktop: &mut DesktopIntegration, win: &mut WindowState) {
+    let on = app.settings.close_to_tray;
+    let supported = close_to_tray_supported();
+    if on && !supported {
+        eprintln!(
+            "tray: close-to-tray is unavailable on this session (Wayland or an unsupported \
+             platform) — closing the window quits the app as usual"
+        );
+    }
+    desktop.set_tray(on && supported);
+    if !on && win.hidden {
+        win.show();
+        win.hidden = false;
+    }
+    // The macroquad close interception is one-way (prevent_quit): arm it
+    // when the option turns ON.
+    if on && supported {
+        prevent_quit();
     }
 }
 
@@ -2427,6 +2818,100 @@ mod tests {
         assert_eq!(args[7], "/abs/x.json");
     }
 
+    /// The OS-facing track info: the stored tag title wins; an empty title
+    /// falls back to the file name without extension (web parity:
+    /// `rec.title || rec.name.replace(/\.[^.]+$/, "")`).
+    #[test]
+    fn track_info_title_falls_back_to_filename() {
+        let t = QueueEntry {
+            id: 1,
+            path: "/m/song name.mp3".into(),
+            title: String::new(),
+            artist: "A".into(),
+            album: String::new(),
+            duration_ms: 0,
+            channels: [false; N_CHANNELS],
+            normalizer_gain: None,
+        };
+        assert_eq!(build_track_info(&t, None).title, "song name");
+        let mut t2 = t.clone();
+        t2.title = "Real Title".into();
+        assert_eq!(build_track_info(&t2, None).title, "Real Title");
+    }
+
+    /// Media-session sync (web parity: the Media Session publisher): only
+    /// CHANGED facts are emitted — the initial Stopped state, Track +
+    /// Playing on start, the re-publish when artwork lands, the Paused and
+    /// Stopped transitions, and Clear when the queue empties.
+    #[test]
+    fn media_sync_emits_only_changed_facts() {
+        let dir = std::env::temp_dir().join(format!("mw-poc-mediasync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut core = AppCore::new(dir.clone(), None);
+        // Wait for the worker's initial snapshot (same pattern as the other
+        // AppCore tests; the engine never touches the fake queue below).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline && !core.poll() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut app = App::new(false);
+        // A real-shaped queue entry (fake path — playback never starts).
+        app.queue = vec![QueueEntry {
+            id: 42,
+            path: "/m/42.mp3".into(),
+            title: "T42".into(),
+            artist: "A".into(),
+            album: "B".into(),
+            duration_ms: 1000,
+            channels: [false; N_CHANNELS],
+            normalizer_gain: None,
+        }];
+        app.scene.reset(1, 0.0);
+        let mut sync = MediaSync::default();
+
+        // Frame 1: track present, nothing playing → Track + Stopped.
+        let ups = media_updates(&app, &core, &mut sync, 0.0);
+        assert!(ups
+            .iter()
+            .any(|u| matches!(u, MediaUpdate::Track(t) if t.id == 42 && t.title == "T42")));
+        assert!(ups.contains(&MediaUpdate::Transport(TransportState::Stopped)));
+        // Frame 2: nothing changed → silence.
+        assert!(media_updates(&app, &core, &mut sync, 100.0).is_empty());
+
+        // Artwork lands → Track re-published, now with art.
+        core.artwork
+            .insert(42, std::sync::Arc::from(&b"\xff\xd8\xff fake"[..]));
+        let ups = media_updates(&app, &core, &mut sync, 200.0);
+        assert!(ups
+            .iter()
+            .any(|u| matches!(u, MediaUpdate::Track(t) if t.id == 42 && t.art.is_some())));
+
+        // Start playing (the state machine reads the UI flag + loaded path;
+        // the sink itself is not real in tests).
+        app.npv.playing = true;
+        core.playback.current_path = Some("/m/42.mp3".into());
+        let ups = media_updates(&app, &core, &mut sync, 300.0);
+        assert!(ups.contains(&MediaUpdate::Transport(TransportState::Playing)));
+
+        // Pause → Paused (the path stays loaded while paused).
+        app.npv.playing = false;
+        let ups = media_updates(&app, &core, &mut sync, 400.0);
+        assert!(ups.contains(&MediaUpdate::Transport(TransportState::Paused)));
+
+        // Stop → Stopped (the path clears).
+        core.playback.current_path = None;
+        let ups = media_updates(&app, &core, &mut sync, 500.0);
+        assert!(ups.contains(&MediaUpdate::Transport(TransportState::Stopped)));
+
+        // Queue emptied (wipe / eviction) → Clear.
+        app.queue.clear();
+        let ups = media_updates(&app, &core, &mut sync, 600.0);
+        assert!(ups.contains(&MediaUpdate::Clear));
+
+        core.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Web parity (App.tsx boot effect): a library with no tracks lands on
     /// the empty screen — never on now-playing with a fabricated queue (the
     /// `scene.reset(0)` length clamp would otherwise manufacture a card with
@@ -2543,6 +3028,24 @@ mod tests {
         assert_eq!(app.scene.pos, 2);
         assert!(!app.advance_to_next()); // end of queue: stop, no loop
         assert_eq!(app.scene.pos, 2);
+    }
+
+    /// Media `previoustrack`: immediate backward skip (web parity: App.tsx
+    /// `prev` → `playAt(prev)`). A staged on-screen candidate must not leak
+    /// into the media skip (same one-step guarantee as `advance_to_next`),
+    /// and the queue head is a no-op — the transport stays untouched.
+    #[test]
+    fn advance_to_prev_skips_back_and_stops_at_queue_head() {
+        let mut app = App::new(false);
+        app.scene.reset(3, 0.0);
+        assert!(app.advance_to_next());
+        assert_eq!(app.scene.pos, 1);
+        app.scene.prev(0.0); // stage a candidate on-screen
+        assert!(app.advance_to_prev());
+        assert_eq!(app.scene.pos, 0);
+        assert!(app.scene.pending.is_none());
+        assert!(!app.advance_to_prev()); // queue head: no-op
+        assert_eq!(app.scene.pos, 0);
     }
 
     /// The dot-grid membership follows the staged candidate (web parity:

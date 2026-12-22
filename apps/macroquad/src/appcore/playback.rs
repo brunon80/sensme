@@ -172,6 +172,12 @@ where
     fn total_duration(&self) -> Option<Duration> {
         self.inner.total_duration()
     }
+    /// OS scrub support (media session seek): delegate to the decoder so a
+    /// seek lands on the underlying source instead of failing with the
+    /// trait's default `NotSupported`.
+    fn try_seek(&mut self, position: Duration) -> Result<(), rodio::source::SeekError> {
+        self.inner.try_seek(position)
+    }
 }
 
 /// Owns the output stream + the current sink. Lives on the UI thread; audio
@@ -297,6 +303,24 @@ impl Playback {
         self.sink.as_ref().map(|s| s.empty()).unwrap_or(false)
     }
 
+    /// The playhead position of the current sink in milliseconds
+    /// (media-session position ticker). `None` when nothing is playing.
+    pub fn position_ms(&self) -> Option<u64> {
+        self.sink
+            .as_ref()
+            .map(|s| s.get_pos().as_millis().min(u64::MAX as u128) as u64)
+    }
+
+    /// Seek the playing sink to `pos` (OS scrub bar / MPRIS `Seek`).
+    /// `false` when nothing is playing or the decoder cannot seek — the
+    /// caller keeps the UI honest rather than pretending the seek landed.
+    pub fn try_seek(&self, pos: Duration) -> bool {
+        match &self.sink {
+            Some(s) => s.try_seek(pos).is_ok(),
+            None => false,
+        }
+    }
+
     pub fn stop(&mut self) {
         if let Some(s) = self.sink.take() {
             s.stop();
@@ -338,6 +362,12 @@ impl Playback {
     pub fn pause(&mut self) {}
     pub fn resume(&mut self) {}
     pub fn finished(&self) -> bool {
+        false
+    }
+    pub fn position_ms(&self) -> Option<u64> {
+        None
+    }
+    pub fn try_seek(&self, _pos: std::time::Duration) -> bool {
         false
     }
     pub fn stop(&mut self) {}

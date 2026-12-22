@@ -261,7 +261,14 @@ Reference: R-6 photos 7520–7521; item list from R-2.
 - Items (PSP order per R-2, minus no-ops — AGENTS §3 forbids silent
   placeholders): View Settings (Time and Battery, Button Caption, All
   Day Channels ON/OFF, default OFF — OFF shows only the time-of-day
-  channel matching the clock),
+  channel matching the clock; **Close to tray** ON/OFF, default OFF —
+  *native-shell addition, not in the PSP original or the web PWA*:
+  documented deviation; closing the window then hides it (playback and
+  the media session keep running) and the OS tray icon — the app mark —
+  offers **Open Moodwave** / **Close Moodwave**. Windows: Shell_NotifyIcon;
+  Linux: StatusNotifierItem; Wayland sessions and other platforms cannot
+  hide windows, so the option persists but the effect is reported as
+  unavailable rather than faked),
   Sound Settings (Dynamic Normalizer ON/OFF, default ON — functional,
   ADR-018), Music Scan, Metadata Lookup (fill missing tags/artwork/label
   from MusicBrainz + Cover Art Archive, ADR-019 — user-initiated only;
