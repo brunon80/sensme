@@ -1,0 +1,15 @@
+#!/bin/sh
+# ============================================================================
+# Moodwave AppImage entry point.
+# ============================================================================
+# The AppImage runtime execs this from $APPDIR on every launch. $APPDIR may
+# be unset under `--appimage-extract-and-run`, hence the $0 fallback (the
+# extracted layout keeps AppRun at the root next to usr/).
+#
+# Pure exec shim: the shell switches into the bundled asset root itself
+# (apps/macroquad/src/main.rs — AppImage asset detection), so there is
+# nothing to cd into or sanitize here.
+if [ -n "${APPDIR:-}" ]; then
+    exec "$APPDIR/usr/bin/sensme-poc" "$@"
+fi
+exec "$(dirname "$0")/usr/bin/sensme-poc" "$@"

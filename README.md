@@ -38,6 +38,20 @@ classifier and bench tooling were removed when it landed — see
 [ADR-021](docs/TECHNICAL_DECISIONS.md) and the integration record in
 `docs/integration/` (Phases 15–22).
 
+## Install
+
+The native desktop app ships from
+[GitHub Releases](https://github.com/brunon80/sensme/releases). Every push
+to `dev`/`main` builds both installers
+([release.yml](.github/workflows/release.yml)): `main` publishes the
+rolling full release (`v<ver>`), `dev` publishes per-push pre-releases
+(`v<ver>-dev.<run>`).
+
+| Platform | Asset | Run |
+|---|---|---|
+| Windows x64 | `Moodwave-<ver>-Setup.exe` | Inno Setup wizard — it asks whether to create a desktop shortcut; uninstall via *Apps & Features → Moodwave* |
+| Linux x64 | `Moodwave-<ver>-x86_64.AppImage` | `chmod +x` and run — self-contained, runs from any directory (needs FUSE, or use `--appimage-extract-and-run`) |
+
 ## Repository layout
 
 ```

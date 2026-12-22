@@ -8,6 +8,11 @@
 #   main → FULL release, rolling: tag `v<ver>`, updated in place on each
 #          main push, asset `Moodwave-<ver>-Setup.exe`.
 #
+# Since 2026-12-22 the same release also carries the Linux x64 AppImage
+# (`Moodwave-<ver>[-dev.<run>]-x86_64.AppImage`, built by the
+# `linux-appimage` job after the Windows one — see that job's comment for
+# the glibc-baseline rationale).
+#
 # ci.yml runs the full fmt/clippy/test matrix on the same pushes; this
 # workflow only builds, packages and publishes, plus two fast inline gates
 # (shell tests + frozen-engine integrity).
@@ -113,3 +118,94 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "Published: $tag -> $asset"
+
+  linux-appimage:
+    name: Linux AppImage (x86-64)
+    # Runs after the Windows job so the release (tag, title, notes) already
+    # exists: this job uploads the AppImage to it and refreshes the notes to
+    # cover both installers — the two publishers never race on `gh release
+    # create`.
+    #
+    # ubuntu-24.04 is the glibc baseline on purpose: the AppImage runs on any
+    # distro with glibc >= 2.39 (Ubuntu 24.04+, mid-2024 onward).
+    # ubuntu-22.04 (glibc 2.35) is deprecated on GitHub Actions (removed
+    # 2027-04-17); ubuntu-latest moves to 26.04 (glibc 2.43) — too new to be
+    # a distribution baseline.
+    needs: windows-installer
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # Toolchain pinned by rust-toolchain.toml (AGENTS.md §3).
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Build-time link deps (playback -> ALSA, folder picker -> wayland-sys;
+      # same set as ci.yml's native job) + mksquashfs for appimagetool.
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libwayland-dev squashfs-tools
+
+      - name: Test (shell + frozen-engine integrity)
+        run: |
+          cargo test -p sensme-poc
+          cargo test --manifest-path crates/sensme-orig/Cargo.toml
+
+      - name: Build AppImage
+        run: apps/macroquad/installer/appimage/build_appimage.sh
+
+      - name: Resolve channel and version
+        id: meta
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/macroquad/Cargo.toml | head -1)
+          if [ -z "$ver" ]; then
+            echo "::error::no package version in apps/macroquad/Cargo.toml"
+            exit 1
+          fi
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo "channel=main" >> "$GITHUB_OUTPUT"
+            echo "version=$ver" >> "$GITHUB_OUTPUT"
+          else
+            # dev (and manual dispatches off dev): build-numbered version.
+            echo "channel=dev" >> "$GITHUB_OUTPUT"
+            echo "version=$ver.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish AppImage (same release as the Windows installer)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          dist=apps/macroquad/installer/dist
+          # "0.1.0.42" -> base "0.1.0" (first three segments, matching the
+          # Windows job's pwsh split).
+          IFS=. read -r v1 v2 v3 _rest <<< "$VERSION"
+          base="$v1.$v2.$v3"
+          if [ "$CHANNEL" = "main" ]; then
+            tag="v$base"           # rolling: one full release per version
+            title="Moodwave $tag (main)"
+            asset_name="Moodwave-$VERSION-x86_64.AppImage"
+          else
+            tag="v$base-dev.$GITHUB_RUN_NUMBER"  # immutable per-push pre-release
+            title="Moodwave $tag (dev pre-release)"
+            # "Moodwave-0.1.0-x86_64.AppImage" -> dev-channel asset name
+            # (mirrors the Windows job's Setup.exe rename).
+            asset_name="Moodwave-$base-dev.$GITHUB_RUN_NUMBER-x86_64.AppImage"
+            mv "$dist/Moodwave-$VERSION-x86_64.AppImage" "$dist/$asset_name"
+          fi
+          asset="$dist/$asset_name"
+          if [ ! -f "$asset" ]; then
+            echo "::error::no AppImage asset found at $asset"
+            exit 1
+          fi
+          sha=$(git rev-parse --short HEAD)
+          # printf, not a multi-line string: the YAML block's indentation
+          # would leak into the notes and GitHub would render indented lines
+          # as a code block.
+          notes="$(printf '%s\n\n%s\n%s\n' \
+            "**$CHANNEL** channel — build #$GITHUB_RUN_NUMBER of commit $sha." \
+            "- **Windows x64**: \`Moodwave-<ver>-Setup.exe\` — Inno Setup 6 wizard; the installer asks whether to create a desktop shortcut. Uninstall via *Apps & Features -> Moodwave*." \
+            "- **Linux x64**: \`$asset_name\` — self-contained AppImage; \`chmod +x\` and run (needs FUSE, or run with \`--appimage-extract-and-run\`).")"
+          gh release edit "$tag" --title "$title" --notes "$notes"
+          gh release upload "$tag" "$asset" --clobber
+          echo "Published: $tag -> $asset"

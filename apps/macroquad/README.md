@@ -208,6 +208,53 @@ Uninstall is standard Windows: *Apps & Features → Moodwave → Uninstall*
 (Inno's `unins000.exe`) removes the program files and the desktop shortcut
 the installer created.
 
+## Linux installer (AppImage)
+
+`installer/appimage/` builds the single-file Linux AppImage (x86-64) — the
+counterpart of the Windows setup:
+
+```sh
+apps/macroquad/installer/appimage/build_appimage.sh
+```
+
+The script
+
+1. runs `cargo build --release -p sensme-poc` (workspace `target/release/`),
+2. assembles the AppDir under `installer/dist/AppDir` — the binary, the
+   runtime assets (the same explicit groups `moodwave.iss` ships), the
+   desktop entry + the Moodwave web mark (the `app.ico` source,
+   `apps/web/public/icons/icon-512.png`), an `AppRun` exec shim and the
+   non-system shared libraries (`libasound.so.2`, `libwayland-client.so.0`,
+   `libffi.so.8`; the GL/X11 stack is *not* bundled — miniquad dlopen()s it
+   at runtime, and bundling driver-adjacent GL libraries breaks hardware GL
+   paths),
+3. packages it with appimagetool (pinned release 1.9.1, sha256-verified,
+   cached under `installer/appimage/.cache/`) →
+   `installer/dist/Moodwave-<ver>-x86_64.AppImage`.
+
+Build-time prereqs on top of the Rust workflow: `squashfs-tools`
+(`mksquashfs`), `libasound2-dev` + `libwayland-dev` (the build-time link
+deps of the playback and folder-picker stacks — the same set CI installs),
+and `curl`/`wget` for the first run only.
+
+Runtime on the user's machine: a normal desktop Linux (X11 or Wayland —
+the system GL/X11 stack), FUSE (`libfuse2` on newer distros) or
+`--appimage-extract-and-run`. The shell finds its own assets inside the
+read-only mount (`$APPDIR/usr/share/moodwave`; `src/main.rs`), so it runs
+from any working directory; relative `--music`/`--png`/`--json` args
+resolve against the launch directory before the switch.
+
+**glibc baseline:** the artifact only runs on hosts whose glibc is at least
+as new as the build host's. CI builds on ubuntu-24.04 (glibc 2.39, the
+widest supported baseline on GitHub Actions); a local build on a newer
+host (e.g. Ubuntu 26.04) produces an AppImage that will not start on older
+distros — build on (or via a container of) the oldest base to support.
+
+Releases: every push to `dev`/`main` publishes the AppImage alongside the
+Windows setup .exe (`.github/workflows/release.yml`, `linux-appimage` job):
+`main` → rolling `v<ver>` full release, `dev` → per-push
+`v<ver>-dev.<run>` pre-release.
+
 ## Boundary rules (post-integration)
 
 - This crate is a workspace member but a shell: engine changes belong in

@@ -57,7 +57,7 @@ mod tokens;
 mod tween;
 mod viewport;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use macroquad::miniquad::conf::{AppleGfxApi, LinuxBackend, Platform as PlatformConf};
@@ -78,6 +78,93 @@ const SHOT_WATER_T: f32 = 12.0;
 /// Pinned clock hour for deterministic shots: 12 → Daytime, matching
 /// the `bg_day.png` backdrop baked at startup.
 const POC_HOUR: usize = 12;
+
+/// Detection half of the AppImage asset-root switch (pure — unit-tested;
+/// the side-effecting [`enter_appimage_asset_root`] runs it at startup).
+///
+/// The shell resolves `assets/` relative to the process CWD — the layout
+/// the Windows installer's shortcut relies on (`installer/moodwave.iss`
+/// sets WorkingDir to the install folder). An AppImage mounts read-only
+/// at `$APPDIR` and is launched from wherever the user happens to be, so
+/// the bundled asset root (`<root>/usr/share/moodwave`, see
+/// `installer/appimage/build_appimage.sh`) must become the CWD instead.
+///
+/// Candidates, in priority order:
+/// 1. `APPDIR` — the AppImage runtime's export for the payload (mounted
+///    AppImage launches, including `AppRun`).
+/// 2. `current_exe()` — `<root>/usr/bin/<exe>` with assets at
+///    `<root>/usr/share/moodwave`: covers `--appimage-extract-and-run`
+///    (where `APPDIR` may be unset) and same-layout plain installs.
+///
+/// A candidate only counts when its `assets/bg_day.png` marker exists, so
+/// a stale `APPDIR` left over from another AppImage can never hijack the
+/// CWD. Every other layout — a `cargo run` from `apps/macroquad`, a bare
+/// `target/release` binary — resolves to `None` and is a no-op.
+fn appimage_asset_root(appdir: Option<&std::ffi::OsStr>, exe: Option<&Path>) -> Option<PathBuf> {
+    let marker = Path::new("assets").join("bg_day.png");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(appdir) = appdir {
+        candidates.push(Path::new(appdir).join("usr/share/moodwave"));
+    }
+    if let Some(exe) = exe {
+        // <root>/usr/bin/<exe> → <root>
+        if let Some(root) = exe
+            .parent()
+            .and_then(|bin| bin.parent())
+            .and_then(|usr| usr.parent())
+        {
+            candidates.push(root.join("usr/share/moodwave"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|root| root.join(&marker).is_file())
+}
+
+/// Side-effecting half of [`appimage_asset_root`]: enters the detected
+/// root before the first relative path is touched. Called at the very top
+/// of `main`, while the process is still single-threaded (the engine
+/// worker spawns later, in `AppCore::new`). A `cd` failure is reported on
+/// stderr and otherwise ignored — the asset loads carry their own honest
+/// `expect`s (`render.rs`), which then surface the real problem.
+fn enter_appimage_asset_root() {
+    let Some(root) = appimage_asset_root(
+        std::env::var_os("APPDIR").as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    ) else {
+        return;
+    };
+    if let Err(e) = std::env::set_current_dir(&root) {
+        eprintln!(
+            "appimage: could not enter asset root {}: {e}",
+            root.display()
+        );
+    }
+}
+
+/// Resolve user-supplied path args (`--music`, and `--shot`'s `--png`/
+/// `--json`) against the launch CWD *before* [`enter_appimage_asset_root`]
+/// moves the CWD: after the switch, a relative path would resolve inside
+/// the (read-only) AppImage mount instead of next to where the user ran
+/// the app. Absolute paths pass through unchanged; a dev run never moves
+/// the CWD, so its behavior is identical either way.
+fn absolutize_path_args(mut args: Vec<String>) -> Vec<String> {
+    const FLAGS: [&str; 3] = ["--music", "--png", "--json"];
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut i = 0;
+    while i < args.len() {
+        if FLAGS.contains(&args[i].as_str()) {
+            if let Some(next) = args.get_mut(i + 1) {
+                let p = Path::new(next);
+                if !p.is_absolute() {
+                    *next = cwd.join(p).to_string_lossy().into_owned();
+                }
+            }
+        }
+        i += 1;
+    }
+    args
+}
 
 fn window_conf() -> Conf {
     // Fullscreen by default: the shell is mostly used full-screen, and the
@@ -698,7 +785,17 @@ async fn main() {
     // first use. See src/console.rs.
     console::attach_parent_console();
 
-    let args: Vec<String> = std::env::args().collect();
+    // Resolve user-supplied paths against the launch CWD *before* the
+    // AppImage switch below moves it (see absolutize_path_args).
+    let args = absolutize_path_args(std::env::args().collect());
+
+    // AppImage: switch into the bundled asset root (`$APPDIR/usr/share/
+    // moodwave`) before any relative path is touched — the shell loads
+    // `assets/` from the CWD (see installer/moodwave.iss on Windows). No-op
+    // outside the AppImage layout; must precede `Renderer::new` below, the
+    // first asset consumer.
+    enter_appimage_asset_root();
+
     let mut renderer = Renderer::new(ASPECT).await;
 
     if let Some(idx) = args.iter().position(|a| a == "--shot") {
@@ -2252,6 +2349,81 @@ mod tests {
         std::fs::remove_file(&gone).expect("remove file");
         std::fs::remove_dir(&dir).expect("remove dir");
         assert!(file_missing(gone.to_str().unwrap()));
+    }
+
+    /// AppImage asset-root detection (see [`appimage_asset_root`]): both
+    /// candidates resolve `<root>/usr/share/moodwave` only when the
+    /// `assets/bg_day.png` marker sits there, a valid `APPDIR` wins over a
+    /// valid-but-different exe layout, and every non-AppImage layout (stale
+    /// `APPDIR`, dev tree, bare binary) resolves to `None`. Pure detection —
+    /// the process CWD is never touched, so this is parallel-test safe.
+    #[test]
+    fn appimage_asset_root_detection() {
+        let base = std::env::temp_dir().join(format!("mw-poc-appimage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Scratch AppDir layout: <root>/usr/share/moodwave/assets/bg_day.png
+        // (the marker) + <root>/usr/bin/ (the exe position for candidate 2).
+        let mk_root = |name: &str| {
+            let root = base.join(name);
+            std::fs::create_dir_all(root.join("usr/share/moodwave/assets")).expect("scratch tree");
+            std::fs::write(root.join("usr/share/moodwave/assets/bg_day.png"), b"x")
+                .expect("marker file");
+            std::fs::create_dir_all(root.join("usr/bin")).expect("bin dir");
+            root
+        };
+        let root_a = mk_root("a");
+        let root_b = mk_root("b");
+        let exe_b = root_b.join("usr/bin/sensme-poc");
+        std::fs::write(&exe_b, b"x").expect("fake exe");
+
+        // Candidate 1: the AppImage runtime's APPDIR export.
+        assert_eq!(
+            appimage_asset_root(Some(root_a.as_os_str()), None),
+            Some(root_a.join("usr/share/moodwave"))
+        );
+        // Candidate 2: the current_exe fallback (extracted AppImage /
+        // same-layout install).
+        assert_eq!(
+            appimage_asset_root(None, Some(exe_b.as_path())),
+            Some(root_b.join("usr/share/moodwave"))
+        );
+        // Priority: a valid APPDIR beats a valid-but-different exe layout.
+        assert_eq!(
+            appimage_asset_root(Some(root_a.as_os_str()), Some(exe_b.as_path())),
+            Some(root_a.join("usr/share/moodwave"))
+        );
+        // No marker → nothing resolves: stale APPDIR, dev tree, bare exe.
+        let stale = base.join("stale");
+        assert_eq!(appimage_asset_root(Some(stale.as_os_str()), None), None);
+        let dev_exe = Path::new("/home/x/proj/target/release/sensme-poc");
+        assert_eq!(appimage_asset_root(None, Some(dev_exe)), None);
+        std::fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    /// User-supplied path args are resolved against the launch CWD before
+    /// the AppImage switch moves it (see [`absolutize_path_args`]): relative
+    /// `--music`/`--png`/`--json` values become absolute, absolute values
+    /// pass through, and non-path values (`--shot`'s state name) are never
+    /// touched.
+    #[test]
+    fn path_args_absolutize_against_launch_cwd() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let args = absolutize_path_args(vec![
+            "--music".to_string(),
+            "rel/music".to_string(),
+            "--shot".to_string(),
+            "ch_idle".to_string(),
+            "--png".to_string(),
+            "out.png".to_string(),
+            "--json".to_string(),
+            "/abs/x.json".to_string(),
+        ]);
+        assert_eq!(Path::new(&args[1]), cwd.join("rel/music").as_path());
+        // --shot's value is a state name, not a path.
+        assert_eq!(args[3], "ch_idle");
+        assert_eq!(Path::new(&args[5]), cwd.join("out.png").as_path());
+        // Absolute paths pass through unchanged.
+        assert_eq!(args[7], "/abs/x.json");
     }
 
     /// Web parity (App.tsx boot effect): a library with no tracks lands on

@@ -50,3 +50,7 @@ baseline/**/*.png
 # binary's --shot mode; the geometry gates re-capture on demand)
 apps/macroquad/shots/
 apps/macroquad/snapshot.json
+
+# AppImage packaging cache (pinned appimagetool download; regenerable:
+# installer/appimage/build_appimage.sh)
+apps/macroquad/installer/appimage/.cache/

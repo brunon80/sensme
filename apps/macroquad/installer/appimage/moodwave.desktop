@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Moodwave
+GenericName=Music player
+Comment=PSP-style music channels — clean-room recreation, offline-first
+Keywords=music;channels;mood;psp;player;
+Exec=AppRun
+Icon=moodwave
+Terminal=false
+Categories=AudioVideo;Audio;Player;
