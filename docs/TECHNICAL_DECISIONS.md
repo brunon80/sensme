@@ -283,6 +283,33 @@ stays removed until it does something). Gated by
 unity live, setting persists across reload) plus Rust unit tests in
 `moodwave-audio::loudness`.
 
+Addendum (2026-12-21) — native Rust app (`apps/macroquad`): the same
+contract, implemented natively. Core storage gains schema v3: a `loudness`
+table (`track_id` → `loudness_version`, `peak`, `rms`, `normalizer_gain`,
+cascading on track delete) with `store_loudness`/`loudness_for`/
+`all_loudness`; the engine worker persists the loudness `load_pcm_streaming`
+already measures over the whole track (v2 measurement path) plus its gain
+beside the analysis. `needs_analysis` also fires for records missing or
+older than `LOUDNESS_VERSION`, so a pre-feature library backfills its gains
+on the next scan (one-time re-decode; the analysis is deterministic — a
+backfill reproduces the original results bit-for-bit). Playback applies the
+stored gain through a per-sample f32 gain filter in front of the rodio sink
+— the same domain as the web `GainNode` — and every gain change (track
+switch or live Sound Settings toggle) glides over exactly 3136 samples,
+the PSP ramp engine's 0x70 chunks × 28 samples (≈71 ms @44.1 kHz; the
+web ramp is time-based over the same interval, the native one
+sample-driven like the original's chunk counter). The UI thread signals
+retargets through an atomic generation counter — no lock is ever taken on
+the audio thread. The snapshot/queue carry the stored gain (playback never
+touches the DB), and the shell applies it with the web `normalizerGainFor`
+rule (stored gain when the toggle is ON, unity otherwise or when the
+record predates the feature). Deviation from the web shell: backfill is
+automatic on rescan (the web requires "Clear and Rebuild"). Gated by Rust
+tests: core storage (roundtrip, v2→v3 migration, cascades), engine
+(backfill + bit-identical re-analysis + settle), gain-ramp math
+(`playback::gain_tests`), alongside the unchanged `moodwave-audio::loudness`
+and web gates. Report: `apps/macroquad/docs/DYNAMIC_NORMALIZER_REPORT.md`.
+
 ## ADR-019 — Metadata enrichment via MusicBrainz + Cover Art Archive
 
 Context: many imported files lack tags/artwork. Streaming-service APIs

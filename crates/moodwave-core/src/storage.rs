@@ -1,5 +1,6 @@
-//! SQLite persistence: schema migrations, tracks, versioned analyses and
-//! classifications. rusqlite with the bundled SQLite (ADR-006).
+//! SQLite persistence: schema migrations, tracks, versioned analyses,
+//! classifications, and Dynamic Normalizer loudness records. rusqlite with
+//! the bundled SQLite (ADR-006).
 //!
 //! Feature vectors are stored as little-endian `f32` blobs — a fixed,
 //! endian-explicit layout so stored vectors are byte-identical across
@@ -10,10 +11,10 @@ use std::path::Path;
 use rusqlite::{params, Connection};
 
 use crate::error::CoreError;
-use crate::models::{ChannelScores, FeatureVector, ToneAxes, Track, TrackId};
+use crate::models::{ChannelScores, FeatureVector, LoudnessRecord, ToneAxes, Track, TrackId};
 
 /// Current schema version. Migrations are numbered and additive.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Open (creating if needed) the library database at `path`.
 pub struct Library {
@@ -83,7 +84,26 @@ impl Library {
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
-        debug_assert_eq!(SCHEMA_VERSION, 2);
+        if version < 3 {
+            // v3: Dynamic Normalizer (ADR-018): per-track loudness + the
+            // static playback gain it maps to, measured at analysis time.
+            // A track with no row predates the feature — shells play it at
+            // unity until it is re-analyzed (the scan backfills).
+            conn.execute_batch(
+                "BEGIN;
+                CREATE TABLE loudness (
+                    track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                    loudness_version INTEGER NOT NULL,
+                    peak REAL NOT NULL,
+                    rms REAL NOT NULL,
+                    normalizer_gain REAL NOT NULL
+                );
+                PRAGMA user_version = 3;
+                COMMIT;",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+        debug_assert_eq!(SCHEMA_VERSION, 3);
         Ok(Self { conn })
     }
 
@@ -270,6 +290,85 @@ impl Library {
             })
     }
 
+    // --- loudness (Dynamic Normalizer, ADR-018) ---
+
+    /// Store (replacing any previous) loudness record for a track. Written
+    /// at analysis time beside the feature vector; the gain is the pure
+    /// function `moodwave_audio::loudness::normalizer_gain` of the measured
+    /// loudness, stored once so playback never re-decodes.
+    ///
+    /// The track row must exist (the foreign key cascades on track delete).
+    pub fn store_loudness(
+        &mut self,
+        track_id: TrackId,
+        rec: &LoudnessRecord,
+    ) -> Result<(), CoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO loudness (track_id, loudness_version, peak, rms, normalizer_gain)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(track_id) DO UPDATE SET
+                     loudness_version = excluded.loudness_version,
+                     peak = excluded.peak,
+                     rms = excluded.rms,
+                     normalizer_gain = excluded.normalizer_gain",
+                params![
+                    track_id.0 as i64,
+                    rec.loudness_version as i64,
+                    rec.peak,
+                    rec.rms,
+                    rec.normalizer_gain,
+                ],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// One track's loudness record: `Some(rec)` when the track was analyzed
+    /// with loudness measurement, `None` when it predates the Dynamic
+    /// Normalizer (or was never analyzed). A missing record is a state,
+    /// never an error — shells play at unity until re-analysis.
+    pub fn loudness_for(&self, track_id: TrackId) -> Result<Option<LoudnessRecord>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT loudness_version, peak, rms, normalizer_gain FROM loudness WHERE track_id = ?1")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![track_id.0 as i64], row_to_loudness_record)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        match rows.next() {
+            Some(r) => r.map(Some).map_err(|e| CoreError::Storage(e.to_string())),
+            None => Ok(None),
+        }
+    }
+
+    /// Every stored loudness record in ONE query — `(track_id,
+    /// LoudnessRecord)` ordered by track id, the whole-library seam for
+    /// shells (same pattern as [`Library::all_classifications`]). Tracks
+    /// without a record (pre-feature) are simply absent.
+    pub fn all_loudness(&self) -> Result<Vec<(TrackId, LoudnessRecord)>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT track_id, loudness_version, peak, rms, normalizer_gain FROM loudness ORDER BY track_id")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                let track_id = r.get::<_, i64>(0)? as u64;
+                Ok((
+                    TrackId(track_id),
+                    LoudnessRecord {
+                        loudness_version: r.get::<_, i64>(1)? as u32,
+                        peak: r.get(2)?,
+                        rms: r.get(3)?,
+                        normalizer_gain: r.get(4)?,
+                    },
+                ))
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
     // --- classifications ---
 
     pub fn store_classification(
@@ -360,15 +459,16 @@ impl Library {
             .map_err(|e| CoreError::Storage(e.to_string()))
     }
 
-    /// Delete every track, analysis, and classification from the library
-    /// (schema is kept). Used to rebuild the library with a different
-    /// analysis engine.
+    /// Delete every track, analysis, classification, and loudness record
+    /// from the library (schema is kept). Used to rebuild the library with
+    /// a different analysis engine.
     pub fn clear_all(&mut self) -> Result<(), CoreError> {
         self.conn
             .execute_batch(
                 "BEGIN;
                 DELETE FROM classifications;
                 DELETE FROM analyses;
+                DELETE FROM loudness;
                 DELETE FROM tracks;
                 COMMIT;",
             )
@@ -409,6 +509,19 @@ fn row_to_track_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         size_bytes: r.get::<_, i64>(8)? as u64,
         modified_epoch: r.get(9)?,
         artwork: None,
+    })
+}
+
+/// Row mapper for the loudness SELECTs: `loudness_version` is stored as
+/// INTEGER, the three scalars as REAL — f32 round-trips exactly through
+/// SQLite's REAL (IEEE-754 double is a superset of f32; the f32→f64→f32
+/// round trip is lossless).
+fn row_to_loudness_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<LoudnessRecord> {
+    Ok(LoudnessRecord {
+        loudness_version: r.get::<_, i64>(0)? as u32,
+        peak: r.get(1)?,
+        rms: r.get(2)?,
+        normalizer_gain: r.get(3)?,
     })
 }
 
@@ -537,6 +650,8 @@ mod tests {
             weights_version: "w1".into(),
         };
         lib.store_classification(id, &axes, &channels).unwrap();
+        lib.store_loudness(id, &loud_record(2, 0.5, 0.1, 1.25))
+            .unwrap();
         lib.clear_all().unwrap();
         assert!(lib.all_tracks().unwrap().is_empty());
         assert!(matches!(
@@ -544,6 +659,10 @@ mod tests {
             Err(CoreError::AnalysisMissing(_))
         ));
         assert!(lib.classification_for(id).is_err());
+        // Loudness went with it: a wiped library has no records (a missing
+        // record is "no gain stored", never an error).
+        assert_eq!(lib.loudness_for(id).unwrap(), None);
+        assert!(lib.all_loudness().unwrap().is_empty());
         // library stays usable after clearing
         let id2 = lib.upsert_track(&sample_track("/m/f.mp3")).unwrap();
         assert_eq!(lib.all_tracks().unwrap().len(), 1);
@@ -570,14 +689,18 @@ mod tests {
             weights_version: "w1".into(),
         };
         lib.store_classification(gone, &axes, &channels).unwrap();
+        lib.store_loudness(gone, &loud_record(2, 0.4, 0.08, 1.5))
+            .unwrap();
 
-        // Existing id → deleted, analysis + classification cascade away.
+        // Existing id → deleted, analysis + classification + loudness
+        // cascade away.
         assert!(lib.delete_track(gone).unwrap());
         assert_eq!(lib.track_by_path("/m/gone.mp3").unwrap(), None);
         assert!(matches!(
             lib.analysis_for(gone),
             Err(CoreError::AnalysisMissing(_))
         ));
+        assert_eq!(lib.loudness_for(gone).unwrap(), None);
         assert!(lib.classification_for(gone).is_err());
 
         // Deleting again (or an unknown id) is a no-op, not an error.
@@ -750,6 +873,119 @@ mod tests {
         // Empty library → empty result.
         lib.clear_all().unwrap();
         assert!(lib.all_classifications().unwrap().is_empty());
+    }
+
+    /// A loudness record with exact f32 values (no tolerance anywhere in
+    /// the loudness tests: SQLite REAL round-trips f32 losslessly).
+    fn loud_record(version: u32, peak: f32, rms: f32, gain: f32) -> LoudnessRecord {
+        LoudnessRecord {
+            loudness_version: version,
+            peak,
+            rms,
+            normalizer_gain: gain,
+        }
+    }
+
+    #[test]
+    fn loudness_roundtrip_is_exact_and_missing_is_none() {
+        let mut lib = Library::open_in_memory().unwrap();
+        let id = lib.upsert_track(&sample_track("/m/l.mp3")).unwrap();
+        // Never analyzed → no record, and that is a state, not an error.
+        assert_eq!(lib.loudness_for(id).unwrap(), None);
+
+        // Bit-exact round trip. The rms/gain values are inexact in decimal
+        // but exact as f32 (1/3, 2/3): the f32→REAL→f32 round trip must be
+        // lossless for them too (REAL is a superset of f32).
+        let rec = loud_record(2, 0.875, 1.0 / 3.0, 2.0 / 3.0);
+        lib.store_loudness(id, &rec).unwrap();
+        assert_eq!(lib.loudness_for(id).unwrap(), Some(rec));
+
+        // Replacing (re-analysis) overwrites, never appends.
+        let rec2 = loud_record(2, 0.5, 0.25, 0.8);
+        lib.store_loudness(id, &rec2).unwrap();
+        assert_eq!(lib.loudness_for(id).unwrap(), Some(rec2));
+    }
+
+    #[test]
+    fn all_loudness_matches_per_track_queries() {
+        let mut lib = Library::open_in_memory().unwrap();
+        let a = lib.upsert_track(&sample_track("/m/l-a.mp3")).unwrap();
+        let b = lib.upsert_track(&sample_track("/m/l-b.mp3")).unwrap();
+        let c = lib.upsert_track(&sample_track("/m/l-c.mp3")).unwrap();
+        let rec_a = loud_record(2, 0.9, 0.3, 0.4);
+        let rec_b = loud_record(2, 0.1, 0.01, 3.0);
+        lib.store_loudness(a, &rec_a).unwrap();
+        lib.store_loudness(b, &rec_b).unwrap();
+        // `c` stays record-less (pre-feature track): simply absent.
+
+        let all = lib.all_loudness().unwrap();
+        assert_eq!(all.len(), 2, "record-less track must be absent");
+        assert_eq!(all[0].0, a);
+        assert_eq!(all[1].0, b);
+        assert_eq!(all[0].1, rec_a);
+        assert_eq!(all[1].1, rec_b);
+        // Byte-for-byte parity with the per-track queries.
+        assert_eq!(lib.loudness_for(a).unwrap(), Some(rec_a));
+        assert_eq!(lib.loudness_for(c).unwrap(), None);
+        // Empty library → empty result.
+        lib.clear_all().unwrap();
+        assert!(lib.all_loudness().unwrap().is_empty());
+    }
+
+    /// A v2 database (pre-loudness schema) migrates additively: existing
+    /// tracks/analyses/classifications survive, the loudness table appears,
+    /// and records for the migrated rows read as "none" until re-analysis.
+    #[test]
+    fn v2_database_migrates_with_loudness_table() {
+        let dir = scratch_dir("loudness-migrate");
+        let path = dir.join("v2.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tracks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT, artist TEXT, album TEXT, genre TEXT, year INTEGER,
+                    duration_ms INTEGER NOT NULL, size_bytes INTEGER NOT NULL,
+                    modified_epoch INTEGER NOT NULL,
+                    artwork BLOB
+                );
+                CREATE TABLE analyses (
+                    track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                    algorithm_version TEXT NOT NULL,
+                    feature_vector_version INTEGER NOT NULL,
+                    features BLOB NOT NULL,
+                    analyzed_at INTEGER NOT NULL
+                );
+                CREATE TABLE classifications (
+                    track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                    weights_version TEXT NOT NULL,
+                    axis_scores BLOB NOT NULL,
+                    channel_scores BLOB NOT NULL,
+                    classified_at INTEGER NOT NULL
+                );
+                INSERT INTO tracks (path, duration_ms, size_bytes, modified_epoch)
+                VALUES ('/m/old.mp3', 1, 1, 1);
+                PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let mut lib = Library::open(&path).unwrap();
+        // Old data intact.
+        let t = lib.track_by_path("/m/old.mp3").unwrap().unwrap();
+        assert_eq!(t.path, "/m/old.mp3");
+        // Pre-feature record state: none.
+        assert_eq!(lib.loudness_for(t.id).unwrap(), None);
+        assert!(lib.all_loudness().unwrap().is_empty());
+        // The migrated schema is writable: a record lands and reads back.
+        let rec = loud_record(2, 0.75, 0.2, 1.1);
+        lib.store_loudness(t.id, &rec).unwrap();
+        assert_eq!(lib.loudness_for(t.id).unwrap(), Some(rec));
+        drop(lib);
+        // Survives reopen.
+        let lib = Library::open(&path).unwrap();
+        assert_eq!(lib.loudness_for(t.id).unwrap(), Some(rec));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

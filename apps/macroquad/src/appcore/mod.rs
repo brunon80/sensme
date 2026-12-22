@@ -418,6 +418,7 @@ mod tests {
                 duration_ms: 1000,
                 modified_epoch: *mod_epoch,
                 channels: c,
+                normalizer_gain: None,
             });
         }
         s
@@ -533,6 +534,7 @@ mod tests {
                     duration_ms: 1000,
                     modified_epoch: 0,
                     channels: [true; N_CHANNELS],
+                    normalizer_gain: None,
                 })
                 .collect(),
         };

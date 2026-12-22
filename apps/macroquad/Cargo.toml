@@ -87,3 +87,10 @@ libc = "0.2"
 # hosts never compile or download it.
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
+
+# Test-only: the engine backfill integration test simulates a pre-ADR-018
+# database (classifications without loudness rows) with raw SQL. rusqlite is
+# already compiled into the tree via moodwave-core (bundled SQLite) — no new
+# dependency cost, and it is never linked into the app binary.
+[dev-dependencies]
+rusqlite = { workspace = true }

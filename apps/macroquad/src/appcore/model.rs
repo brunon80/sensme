@@ -33,6 +33,11 @@ pub struct ClassifiedTrack {
     /// Channel membership, ordered to match `Channel::ALL` / `CHANNEL_HUES`.
     /// `true` = the frozen engine classified this track into that channel.
     pub channels: [bool; N_CHANNELS],
+    /// Static playback gain for the Dynamic Normalizer (ADR-018), measured
+    /// at analysis time; `None` = the record predates the feature (plays at
+    /// unity until re-analyzed). Carried on the snapshot/queue so playback
+    /// never touches the DB.
+    pub normalizer_gain: Option<f32>,
 }
 
 /// The full classified library, as observed by the UI. One copy lives in the
@@ -71,6 +76,9 @@ pub struct QueueEntry {
     /// Duration in milliseconds (from the stored tag row).
     pub duration_ms: u64,
     pub channels: [bool; N_CHANNELS],
+    /// Dynamic Normalizer playback gain (ADR-018); `None` = record predates
+    /// the feature (plays at unity). See [`ClassifiedTrack::normalizer_gain`].
+    pub normalizer_gain: Option<f32>,
 }
 
 impl QueueEntry {
@@ -83,6 +91,7 @@ impl QueueEntry {
             album: t.album.clone(),
             duration_ms: t.duration_ms,
             channels: t.channels,
+            normalizer_gain: t.normalizer_gain,
         }
     }
 }
@@ -175,6 +184,8 @@ pub fn fallback_queue() -> Vec<QueueEntry> {
         album: album.to_string(),
         duration_ms: 0,
         channels: [false; N_CHANNELS],
+        // Shot mode draws fabricated data: no real track, no stored gain.
+        normalizer_gain: None,
     };
     vec![
         mk(
@@ -269,6 +280,7 @@ mod tests {
             duration_ms: 0,
             modified_epoch: 0,
             channels: [false; N_CHANNELS],
+            normalizer_gain: None,
         };
         t.channels[0] = true; // energetic
         snap.tracks.push(t.clone());

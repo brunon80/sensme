@@ -171,6 +171,34 @@ pub struct Classification {
     pub channels: ChannelScores,
 }
 
+/// Per-track loudness record for the Dynamic Normalizer (ADR-018).
+///
+/// Measured at analysis time over the WHOLE decoded track (measurement-only
+/// mono downmix — `moodwave-audio::loudness`, never fed to the engine) and
+/// reduced once to the static playback gain. Stored beside the analysis:
+/// playback never re-decodes, and re-classification never re-measures.
+///
+/// This is the storage-side twin of `moodwave_audio::loudness::Loudness`
+/// plus the gain mapping; the two stay in step via `loudness_version`
+/// (bump `LOUDNESS_VERSION` on any semantic change — AGENTS §2 versioning).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoudnessRecord {
+    /// Version of the loudness measurement + gain mapping that produced
+    /// this record (`moodwave_audio::loudness::LOUDNESS_VERSION`). A
+    /// record from an older version is re-measured on the next scan.
+    pub loudness_version: u32,
+    /// True peak absolute amplitude, 0.0–1.0 normalized.
+    pub peak: f32,
+    /// Root-mean-square amplitude over all measured samples, 0.0–1.0
+    /// normalized.
+    pub rms: f32,
+    /// Static playback gain the normalizer steers this track toward:
+    /// 1.0 = unity; < 1.0 cuts loud tracks, > 1.0 boosts quiet ones.
+    /// Bounded and peak-capped by `moodwave_audio::loudness::normalizer_gain`
+    /// (0.2–3.0, post-gain peak ceiling 0.99, silence guard).
+    pub normalizer_gain: f32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

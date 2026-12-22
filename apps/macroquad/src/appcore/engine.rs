@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use moodwave_audio::load_pcm_streaming;
-use moodwave_core::models::{ChannelScores, FeatureVector, ToneAxes, Track};
+use moodwave_audio::loudness::{normalizer_gain, LOUDNESS_VERSION};
+use moodwave_core::models::{ChannelScores, FeatureVector, LoudnessRecord, ToneAxes, Track};
 use moodwave_core::scan::scan_directory;
 use moodwave_core::Library;
 use moodwave_psp_orig::{analyze_pcm, channel_scores, PSP_ENGINE_VERSION};
@@ -189,11 +190,32 @@ fn scan_and_analyze(
     let _ = tx.send(EngineEvent::Status(EngineStatus::Ready));
 }
 
-/// True when the track has no stored classification at the current engine
-/// version (so it must be decoded + analyzed + classified).
+/// True when the track must be decoded + analyzed + classified:
+///
+/// - no stored classification at the current engine version, OR
+/// - no stored loudness at the current measurement version.
+///
+/// The second condition is the Dynamic Normalizer backfill (ADR-018): a
+/// library analyzed before the feature carries no loudness record, so the
+/// next scan re-decodes each track once to measure it (the analysis itself
+/// is deterministic — re-running it changes nothing but adds the gain).
+/// After the backfill, re-classification still never re-decodes current
+/// tracks (AGENTS §2).
 fn needs_analysis(lib: &Library, id: u64) -> bool {
-    match lib.classification_for(moodwave_core::models::TrackId(id)) {
-        Ok((_axes, channels)) => channels.weights_version != PSP_ENGINE_VERSION,
+    let classification_current = match lib.classification_for(moodwave_core::models::TrackId(id)) {
+        Ok((_axes, channels)) => channels.weights_version == PSP_ENGINE_VERSION,
+        Err(_) => false,
+    };
+    if !classification_current {
+        return true;
+    }
+    match lib.loudness_for(moodwave_core::models::TrackId(id)) {
+        // Missing or older measurement → re-decode so the normalizer gain
+        // exists. A storage error also counts as "needs analysis": never
+        // silently skip the loudness of a track. A current measurement
+        // settles (the analysis stays deterministic; nothing to re-do).
+        Ok(Some(rec)) => rec.loudness_version != LOUDNESS_VERSION,
+        Ok(None) => true,
         Err(_) => true,
     }
 }
@@ -227,6 +249,23 @@ fn analyze_one(lib: &mut Library, track: &Track) -> Result<(), String> {
     };
     lib.store_analysis(moodwave_core::models::TrackId(track.id.0), &fv)
         .map_err(|e| e.to_string())?;
+
+    // Dynamic Normalizer (ADR-018): loudness measured over the WHOLE track
+    // during the same streaming decode (never fed to the engine, never
+    // re-measured at playback), reduced once to its static gain and stored
+    // beside the analysis. A record from an older LOUDNESS_VERSION is
+    // re-measured by `needs_analysis` on the next scan.
+    let loud = streamed.loudness;
+    lib.store_loudness(
+        moodwave_core::models::TrackId(track.id.0),
+        &LoudnessRecord {
+            loudness_version: LOUDNESS_VERSION,
+            peak: loud.peak,
+            rms: loud.rms,
+            normalizer_gain: normalizer_gain(&loud),
+        },
+    )
+    .map_err(|e| e.to_string())?;
 
     let axes = ToneAxes {
         scores: [0.0; 12],
@@ -262,6 +301,23 @@ fn publish_snapshot(lib: &Library, tx: &Sender<EngineEvent>) {
             return;
         }
     };
+    // Dynamic Normalizer gains (ADR-018): ONE whole-library query, keyed by
+    // track id — the snapshot/queue carry the stored gain so playback never
+    // touches the DB. A failed query degrades to "no gain stored" (unity at
+    // playback) with an explicit error event — never a silent swallow, and
+    // never a fabricated gain.
+    let gains: HashMap<u64, f32> = match lib.all_loudness() {
+        Ok(v) => v
+            .into_iter()
+            .map(|(id, rec)| (id.0, rec.normalizer_gain))
+            .collect(),
+        Err(e) => {
+            let _ = tx.send(EngineEvent::Error(format!(
+                "snapshot: loudness (playing at unity): {e}"
+            )));
+            HashMap::new()
+        }
+    };
     let mut snap = LibrarySnapshot::default();
     for t in tracks {
         // Unclassified (e.g. an unsupported-rate file): a real library
@@ -285,6 +341,7 @@ fn publish_snapshot(lib: &Library, tx: &Sender<EngineEvent>) {
             duration_ms: t.duration_ms,
             modified_epoch: t.modified_epoch,
             channels: membership,
+            normalizer_gain: gains.get(&t.id.0).copied(),
         });
     }
     let _ = tx.send(EngineEvent::Snapshot(snap));
@@ -373,6 +430,25 @@ mod tests {
             for s in &ch.scores {
                 assert!(*s == 0.0 || *s == 1.0, "non-binary score {s}");
             }
+        }
+
+        // Dynamic Normalizer (ADR-018): every fixture carries a loudness
+        // record at the current measurement, its stored gain equals the
+        // deterministic mapping recomputed from the stored loudness, and
+        // the snapshot delivers the gain for playback.
+        use moodwave_audio::loudness::Loudness;
+        for t in &snap.tracks {
+            let rec = lib
+                .loudness_for(moodwave_core::models::TrackId(t.id))
+                .expect("loudness query")
+                .expect("loudness stored for every analyzed fixture");
+            assert_eq!(rec.loudness_version, LOUDNESS_VERSION);
+            let want = normalizer_gain(&Loudness {
+                peak: rec.peak,
+                rms: rec.rms,
+            });
+            assert_eq!(rec.normalizer_gain.to_bits(), want.to_bits());
+            assert_eq!(t.normalizer_gain, Some(rec.normalizer_gain));
         }
         // The frozen engine deterministically classifies the tone fixtures
         // into at least one channel across the set (never fabricated: this
@@ -662,6 +738,151 @@ mod tests {
 
         tx_cmd.send(EngineCommand::Shutdown).expect("send shutdown");
         worker.join().expect("worker joins");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The Dynamic Normalizer gate (ADR-018): a current classification
+    /// alone is NOT enough — the track also needs a loudness record at the
+    /// current measurement version (the pre-feature backfill). Missing or
+    /// stale loudness (and stale engine weights) force re-analysis; a
+    /// current classification + current loudness settles.
+    #[test]
+    fn needs_analysis_backfills_missing_or_stale_loudness() {
+        let mut lib = Library::open_in_memory().unwrap();
+        let t = moodwave_core::models::Track {
+            id: moodwave_core::models::TrackId(0),
+            path: "/m/n.mp3".into(),
+            title: None,
+            artist: None,
+            album: None,
+            genre: None,
+            year: None,
+            duration_ms: 1,
+            size_bytes: 1,
+            modified_epoch: 1,
+            artwork: None,
+        };
+        let id = lib.upsert_track(&t).unwrap();
+
+        // Nothing stored at all.
+        assert!(needs_analysis(&lib, id.0));
+
+        // Current classification, no loudness → still needs analysis.
+        let axes = moodwave_core::models::ToneAxes {
+            scores: [0.0; 12],
+            weights_version: PSP_ENGINE_VERSION.into(),
+        };
+        let channels = moodwave_core::models::ChannelScores {
+            scores: [0.0; N_CHANNELS],
+            weights_version: PSP_ENGINE_VERSION.into(),
+        };
+        lib.store_classification(id, &axes, &channels).unwrap();
+        assert!(needs_analysis(&lib, id.0), "missing loudness must backfill");
+
+        // Loudness at the current version → settled.
+        let rec = |v| moodwave_core::models::LoudnessRecord {
+            loudness_version: v,
+            peak: 0.5,
+            rms: 0.1,
+            normalizer_gain: 1.0,
+        };
+        lib.store_loudness(id, &rec(LOUDNESS_VERSION)).unwrap();
+        assert!(!needs_analysis(&lib, id.0));
+
+        // Older measurement version → re-measure.
+        lib.store_loudness(id, &rec(LOUDNESS_VERSION.saturating_sub(1)))
+            .unwrap();
+        assert!(needs_analysis(&lib, id.0), "stale loudness must re-measure");
+
+        // Current loudness but stale engine weights → analysis regardless.
+        // (The classifications schema stores ONE weights_version per row —
+        // taken from the axes — so both halves go stale together, exactly
+        // as `analyze_one` writes them.)
+        lib.store_loudness(id, &rec(LOUDNESS_VERSION)).unwrap();
+        let stale_axes = moodwave_core::models::ToneAxes {
+            scores: [0.0; 12],
+            weights_version: "old-engine".into(),
+        };
+        let stale = moodwave_core::models::ChannelScores {
+            scores: [0.0; N_CHANNELS],
+            weights_version: "old-engine".into(),
+        };
+        lib.store_classification(id, &stale_axes, &stale).unwrap();
+        assert!(needs_analysis(&lib, id.0));
+    }
+
+    /// The end-to-end pre-feature backfill contract (ADR-018): a library
+    /// whose tracks carry classifications but NO loudness — exactly what a
+    /// database written before the Dynamic Normalizer looked like — is
+    /// re-decoded once by the next scan, producing bit-identical results,
+    /// and then settles.
+    #[test]
+    fn loudness_backfill_reanalyzes_pre_feature_records() {
+        let root = scratch("backfill");
+        let music = fixture_music_dir(&root);
+        let db = root.join("library.db");
+        let mut lib = Library::open(&db).expect("open lib");
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+
+        // First scan: normal analysis + loudness.
+        scan_and_analyze(&mut lib, music.to_str().unwrap(), &cancel, &tx);
+        let _events1 = drain(&rx);
+        let first: Vec<_> = lib
+            .all_loudness()
+            .expect("all loudness")
+            .into_iter()
+            .collect();
+        assert_eq!(first.len(), FIXTURES.len());
+
+        // Simulate the pre-feature state: drop every loudness record (the
+        // classifications stay — this is the old-schema row set).
+        {
+            let conn = rusqlite::Connection::open(&db).expect("raw conn");
+            conn.execute_batch("DELETE FROM loudness;")
+                .expect("wipe loudness");
+        }
+        for t in lib.all_tracks().expect("tracks") {
+            assert!(
+                needs_analysis(&lib, t.id.0),
+                "pre-feature track must need analysis"
+            );
+        }
+
+        // Second scan: re-analyzes everything once …
+        scan_and_analyze(&mut lib, music.to_str().unwrap(), &cancel, &tx);
+        let events2 = drain(&rx);
+        assert!(
+            events2.iter().any(|e| matches!(
+                e,
+                EngineEvent::Status(EngineStatus::Analyzing { total, .. }) if *total == FIXTURES.len()
+            )),
+            "backfill did not re-analyze: {events2:?}"
+        );
+        let second: Vec<_> = lib
+            .all_loudness()
+            .expect("all loudness")
+            .into_iter()
+            .collect();
+        assert_eq!(second.len(), FIXTURES.len());
+        // … with bit-identical results (the analysis is deterministic).
+        for ((id1, r1), (id2, r2)) in first.iter().zip(second.iter()) {
+            assert_eq!(id1, id2);
+            assert_eq!(r1.peak.to_bits(), r2.peak.to_bits());
+            assert_eq!(r1.rms.to_bits(), r2.rms.to_bits());
+            assert_eq!(r1.normalizer_gain.to_bits(), r2.normalizer_gain.to_bits());
+        }
+
+        // Third scan: everything is current again — no re-decode.
+        scan_and_analyze(&mut lib, music.to_str().unwrap(), &cancel, &tx);
+        let events3 = drain(&rx);
+        assert!(
+            !events3.iter().any(|e| matches!(
+                e,
+                EngineEvent::Status(EngineStatus::Analyzing { total, .. }) if *total > 0
+            )),
+            "settled library re-analyzed: {events3:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

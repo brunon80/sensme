@@ -129,7 +129,10 @@ Done gate:
 - [x] Dynamic Normalizer: per-track loudness → playback gain, recovered
       contract from the original EBOOT, clean-room algorithm
       (ADR-018, `docs/RE_DYNAMIC_NORMALIZER.md`;
-      gate: `apps/web/scripts/normalizer.mjs`)
+      gate: `apps/web/scripts/normalizer.mjs`; native Rust app implements
+      the same contract — schema-v3 loudness store + rodio gain stage with
+      the PSP 3136-sample ramp, ADR-018 addendum +
+      `apps/macroquad/docs/DYNAMIC_NORMALIZER_REPORT.md`)
 - [x] Mouse input path: wheel steps, clickable chips/tiles/cards, drag
       scrub (UI_SPEC §9; gate: `apps/web/scripts/mouse.mjs`)
 - [x] Metadata enrichment: MusicBrainz + Cover Art Archive (ADR-019;

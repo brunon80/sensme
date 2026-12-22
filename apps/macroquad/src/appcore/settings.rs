@@ -1,10 +1,10 @@
 //! App-level settings + favourites persistence (Phase 9 §9).
 //!
 //! These are *application* settings, deliberately kept OUT of the engine's
-//! SQLite schema (which stays at v1, unchanged). They persist as a small JSON
-//! file in the user-data directory so they survive restart. The four menu
-//! toggles mirror the production `Settings` (Options.tsx); `music_dir` and
-//! `favourites` are the standalone app's library bindings.
+//! SQLite schema (which carries engine data only). They persist as a small
+//! JSON file in the user-data directory so they survive restart. The four
+//! menu toggles mirror the production `Settings` (Options.tsx); `music_dir`
+//! and `favourites` are the standalone app's library bindings.
 
 use std::collections::HashMap;
 use std::fs;

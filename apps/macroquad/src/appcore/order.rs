@@ -189,6 +189,7 @@ mod tests {
                         duration_ms: 1000,
                         modified_epoch: 0,
                         channels,
+                        normalizer_gain: None,
                     }
                 })
                 .collect(),

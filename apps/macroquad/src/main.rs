@@ -536,8 +536,10 @@ impl App {
     /// copies). A file that is gone evicts the track from the library; the
     /// refreshed snapshot then continues the queue with the next track.
     fn try_start_playback(&mut self, core: &mut AppCore) {
-        let (id, path) = match current_entry(self) {
-            Some(t) if !t.path.is_empty() => (t.id, t.path.clone()),
+        let (id, path, gain) = match current_entry(self) {
+            Some(t) if !t.path.is_empty() => {
+                (t.id, t.path.clone(), normalizer_gain_for(t, &self.settings))
+            }
             // Empty path: the shot-mode fallback queue (no real file).
             _ => return,
         };
@@ -545,7 +547,7 @@ impl App {
             self.evict_missing(core, id, &path);
             return;
         }
-        match core.playback.play(&path) {
+        match core.playback.play(&path, gain) {
             Ok(()) => self.npv.playing = true,
             Err(e) => {
                 eprintln!("playback: {e}");
@@ -1384,6 +1386,18 @@ fn current_entry(app: &App) -> Option<&QueueEntry> {
     app.queue.get(app.scene.pos % app.queue.len().max(1))
 }
 
+/// The Dynamic Normalizer playback gain for `t` (ADR-018; web parity
+/// `App.tsx` `normalizerGainFor`): the track's stored gain when the Sound
+/// Settings toggle is ON, unity otherwise or when the record predates the
+/// feature (no stored gain → never fabricate one).
+fn normalizer_gain_for(t: &QueueEntry, settings: &MenuSettings) -> f32 {
+    if settings.dynamic_normalizer {
+        t.normalizer_gain.unwrap_or(1.0)
+    } else {
+        1.0
+    }
+}
+
 /// Prefetch the album art for every card the scene draws — the outgoing
 /// card, all visible slots, and the next one entering (`Scene::
 /// prefetch_indices`, derived from the live (pos, pending) pair and the
@@ -1565,6 +1579,7 @@ fn apply_action(app: &mut App, core: &mut AppCore, a: Option<Action>) {
     let Some(a) = a else { return };
     match a {
         Action::Toggle(k) => {
+            let normalizer_toggled = matches!(k, SettingKey::Normalizer);
             match k {
                 SettingKey::Clock => app.settings.show_clock = !app.settings.show_clock,
                 SettingKey::Captions => {
@@ -1589,6 +1604,17 @@ fn apply_action(app: &mut App, core: &mut AppCore, a: Option<Action>) {
             core.settings.dynamic_normalizer = app.settings.dynamic_normalizer;
             core.settings.all_day_channels = app.settings.all_day_channels;
             core.persist_settings();
+            // Dynamic Normalizer (ADR-018): the toggle is LIVE — re-apply
+            // the gain to the playing track (it glides over the PSP ramp
+            // interval; web parity: App.tsx re-runs `player.setGain` on
+            // every settings change). With nothing playing the value is
+            // simply remembered for the next track.
+            if normalizer_toggled {
+                let gain = current_entry(app)
+                    .map(|t| normalizer_gain_for(t, &app.settings))
+                    .unwrap_or(1.0);
+                core.playback.set_gain(gain);
+            }
         }
         Action::Scan => core.request_scan(),
         Action::Rebuild => {
@@ -1970,6 +1996,8 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
                 album: String::new(),
                 duration_ms: 0,
                 channels: [false; N_CHANNELS],
+                // Shot mode: fabricated track, no stored normalizer gain.
+                normalizer_gain: None,
             }];
             match state.as_str() {
                 // Mid-scroll phase: title at ~60% of its cycle (offset
@@ -2342,6 +2370,7 @@ mod tests {
                     c[i] = true;
                     c
                 },
+                normalizer_gain: None,
             })
             .collect();
         app.scene.reset(3, 0.0);
