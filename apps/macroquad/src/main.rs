@@ -28,9 +28,21 @@
 //! Water time is pinned (`SHOT_WATER_T`) so shots are reproducible.
 //! `--size WxH` captures the full window including letterbox bars.
 
+// Windows GUI subsystem (no-op on Linux/macOS): without this the exe links
+// as a console app and Windows opens a CMD window alongside the macroquad
+// window on every launch (double-click, Start menu, installer shortcut).
+// The shell is pure GUI — nothing reads stdin — so the console is never
+// needed. Terminal diagnostics are restored by `console.rs` when the exe
+// is started from a cmd/PowerShell prompt; launches with no parent console
+// stay console-less and the `eprintln!` diagnostics below silently no-op
+// (Rust's print macros ignore write errors; verified). Shot mode is
+// unaffected either way (it writes files, not stdout).
+#![windows_subsystem = "windows"]
+
 mod appcore;
 mod camera;
 mod channels;
+mod console;
 mod glinfo;
 mod marquee;
 mod npview;
@@ -678,6 +690,14 @@ impl App {
 
 #[macroquad::main(window_conf)]
 async fn main() {
+    // Windows only (no-op elsewhere): adopt the launching terminal's
+    // console so the `eprintln!` diagnostics show when this GUI-subsystem
+    // exe is started from a cmd/PowerShell prompt; double-click launches
+    // stay console-less and redirected launches keep their inherited
+    // handles. Must precede the first print — std caches stdio handles on
+    // first use. See src/console.rs.
+    console::attach_parent_console();
+
     let args: Vec<String> = std::env::args().collect();
     let mut renderer = Renderer::new(ASPECT).await;
 

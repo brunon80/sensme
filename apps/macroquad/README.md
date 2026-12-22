@@ -165,6 +165,19 @@ workspace member, so the Windows-local copy must mirror the whole repository
 (the engine crates + `fixtures/` live outside this directory); see
 `tools/README.md`.
 
+### Terminal diagnostics (Windows)
+
+The exe is a GUI-subsystem build (`#![windows_subsystem = "windows"]`), so
+double-clicking it never opens a CMD window beside the app. Started from a
+cmd/PowerShell prompt instead, `src/console.rs` attaches the process to that
+console, so the `eprintln!` diagnostics (engine errors, playback, snapshot
+writes) show there. Launches that already redirect or pipe output —
+`run_win.bat`'s `2> logs\last.log`, `cargo run` — hand the process valid
+inherited handles, which are left untouched (the redirection still wins).
+While attached, Ctrl+C/Ctrl+Break typed at the prompt are ignored (they
+belong to the shell — the prompt returns immediately for GUI-subsystem
+children); closing the terminal ends the app, same as a console build.
+
 ### Windows installer
 
 `installer/` builds the single-file Windows setup (Inno Setup 6):
