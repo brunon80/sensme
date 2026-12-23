@@ -706,6 +706,48 @@ pub mod motion {
     pub const MENU_OPEN_MS: f64 = 220.0;
 }
 
+/// Startup splash (`splash`) — the Moodwave opening. Visual language from
+/// the original SensMe attract screen (R-8, PPSSPP capture of the retail
+/// EBOOT): hue-cycling gradient backdrop, animated wave ribbons with a
+/// travelling crest flare, brand mark + wordmark lower-left. Branding is
+/// Moodwave's own mark (docs/branding, ADR-020); timings are product-owner
+/// approved (UI_SPEC §10).
+pub mod splash {
+    /// Fade-in from black (R-8: black → full alpha over ~1.5 s).
+    pub const FADE_IN_MS: f64 = 1500.0;
+    /// Minimum hold after the fade-in (any input skips early). Gives the
+    /// hue sweep and wave ribbons time to read before the landing screen.
+    pub const HOLD_MS: f64 = 7000.0;
+    /// Fade-out into the landing screen.
+    pub const FADE_OUT_MS: f64 = 450.0;
+    /// Hue-wheel rotation period of the backdrop gradient (seconds).
+    /// Retimed so the color visibly sweeps during the native opening.
+    pub const HUE_CYCLE_S: f32 = 16.0;
+    /// Hue at splash start (R-8 opens on green ≈0.38 at fade-in — the
+    /// high-contrast leg of the wheel, so the cycle reads as motion
+    /// inside the hold; measured 0.36+0.05·t_rel).
+    pub const HUE_PHASE0: f32 = 0.38;
+    /// Wave-ribbon band centre (viewport-height fraction from the top).
+    /// R-8 ribbon trace: 0.52–0.54.
+    pub const WAVE_Y: f32 = 0.52;
+    /// Ribbon vertical amplitude (viewport-height fraction). R-8 hump
+    /// spans ≈0.1 at the crest (hump adds ≈0.05 on top of the band).
+    pub const WAVE_AMP: f32 = 0.07;
+    /// Ribbon phase speed (rad/s base; per-ribbon factor in the shader).
+    pub const WAVE_SPEED: f32 = 1.1;
+    /// Crest-flare horizontal drift (screen widths per second). R-8
+    /// crest is near-stationary (0.70→0.66 over 7 s); the motion in the
+    /// reference is ribbon undulation + hue, not crest travel.
+    pub const CREST_SPEED: f32 = 0.01;
+    /// Logo block left edge (viewport-width fraction).
+    pub const LOGO_X: f32 = 0.11;
+    /// Logo baseline (viewport-height fraction). R-8 wordmark sits at
+    /// ≈0.79 (text bottom ≈0.80).
+    pub const LOGO_Y: f32 = 0.79;
+    /// Startup jingle length (ms) — synthesized, never a shipped sample.
+    pub const JINGLE_MS: u32 = 9000;
+}
+
 /// Now-playing dimming while the grid is open (`layout.np.dim`).
 pub mod np_dim {
     pub const SCALE: f32 = 0.78;
@@ -886,6 +928,19 @@ mod tests {
             "\"#7CC96F\"",
             "\"#E06CE0\"",
             "\"#E89A55\"",
+            // Startup splash (R-8 PPSSPP capture; measured 2026-12-23).
+            "\"fadeInMs\": 1500",
+            "\"holdMs\": 7000",
+            "\"fadeOutMs\": 450",
+            "\"hueCycleS\": 16",
+            "\"huePhase0\": 0.38",
+            "\"waveY\": 0.52",
+            "\"waveAmp\": 0.07",
+            "\"waveSpeed\": 1.1",
+            "\"crestSpeed\": 0.01",
+            "\"logoX\": 0.11",
+            "\"logoY\": 0.79",
+            "\"jingleMs\": 9000",
         ];
         for c in checks {
             assert!(

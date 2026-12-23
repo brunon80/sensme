@@ -44,6 +44,7 @@ mod camera;
 mod channels;
 mod console;
 mod glinfo;
+mod jingle;
 mod marquee;
 mod npview;
 mod options;
@@ -53,6 +54,7 @@ mod scene;
 mod shaders;
 mod slotmodel;
 mod snapshot;
+mod splash;
 mod tokens;
 mod tween;
 mod viewport;
@@ -320,6 +322,9 @@ fn window_conf() -> Conf {
 /// `carousel` / `nowplaying`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
+    /// Startup splash (UI_SPEC §10): Moodwave opening (hue-cycling wave
+    /// backdrop + brand mark + jingle) covering the engine load.
+    Splash,
     /// Web `boot`: backdrop + water + clock + the now-playing caption
     /// set while the engine loads (App.tsx initial state).
     Boot,
@@ -461,6 +466,12 @@ struct App {
     /// The empty card's centered Import button was pressed (released
     /// inside it → the import action, same as the caption chip).
     pressed_empty_btn: bool,
+    /// Startup splash (UI_SPEC §10): sim time at which the fade-out
+    /// began (`None` while holding), the user-skip flag, and the
+    /// play-the-jingle-once guard.
+    splash_fadeout: Option<f64>,
+    splash_skip: bool,
+    jingle_started: bool,
 }
 
 /// Map a backdrop entry to its `tokens::CHANNEL_HUES` dot index
@@ -553,10 +564,15 @@ impl App {
         let mut app = App {
             scene: Scene::new(QUEUE_LEN, ASPECT),
             ch: ChannelState::new(false, hour),
-            // Web parity: interactive mode boots on the boot screen
-            // (App.tsx initial state) and lands on now-playing / empty
-            // once the engine has loaded; shot/bench keep the grid.
-            screen: if live { Screen::Boot } else { Screen::Channels },
+            // Interactive mode opens on the startup splash (UI_SPEC
+            // §10), which covers the engine load and lands on the
+            // now-playing / empty screen once ready; shot/bench keep
+            // the grid (deterministic captures).
+            screen: if live {
+                Screen::Splash
+            } else {
+                Screen::Channels
+            },
             sim_t: 0.0,
             hover_chip: None,
             pressed_chip: None,
@@ -576,6 +592,9 @@ impl App {
             pick: None,
             evict_pending: None,
             pressed_empty_btn: false,
+            splash_fadeout: None,
+            splash_skip: false,
+            jingle_started: false,
         };
         if live {
             // The transport starts stopped (web player state); the boot
@@ -1040,7 +1059,11 @@ async fn main() {
     loop {
         // Window close: macroquad drops this future; `AppCore::drop` is the
         // shutdown hook (worker joined, playback stopped, DB finalized).
-        app.sim_t += get_frame_time() as f64 * 1000.0;
+        let frame_ms = get_frame_time() as f64 * 1000.0;
+        // Keep splash visuals and its independently playing jingle on the
+        // same elapsed-time clock. If fullscreen or shader setup stalls a
+        // frame, the next frame catches up instead of appearing frozen.
+        app.sim_t += frame_ms;
         // Native folder picker (import action): poll the dialog thread
         // without blocking; exactly one result arrives, then the channel
         // disconnects. The dialog never blocks the render loop.
@@ -1188,6 +1211,34 @@ async fn main() {
             fullscreen_requested = true;
             set_fullscreen(true);
         }
+        // Startup splash (UI_SPEC §10): covers the engine load; the
+        // jingle plays once on the first splash frame; the splash
+        // resolves to the landing screen (boot_land) once the engine is
+        // ready AND the hold elapsed (or the user skipped after the
+        // min-time guard), with a fade-out in between.
+        if app.live && app.screen == Screen::Splash {
+            if !app.jingle_started {
+                app.jingle_started = true;
+                if let Err(e) = core.playback.play_jingle() {
+                    eprintln!("startup sound unavailable: {e}");
+                }
+            }
+            if let Err(e) = core.playback.update_jingle() {
+                eprintln!("startup sound unavailable: {e}");
+            }
+            let ready = matches!(core.status, EngineStatus::Ready | EngineStatus::Idle)
+                && (!core.scan_requested || app.boot_phase == BootPhase::Done);
+            if app.splash_fadeout.is_none()
+                && splash::should_resolve(app.sim_t, ready, app.splash_skip)
+            {
+                app.splash_fadeout = Some(app.sim_t);
+            }
+            if let Some(t0) = app.splash_fadeout {
+                if app.sim_t - t0 >= tokens::splash::FADE_OUT_MS {
+                    app.boot_land(&mut core);
+                }
+            }
+        }
         // Web parity (App.tsx boot effect): the boot screen resolves
         // once the initial library load finished — land on Now-Playing
         // of the time-of-day channel when populated (else the first
@@ -1259,6 +1310,7 @@ async fn main() {
                 Screen::Channels => &grid_rects,
                 Screen::Empty => &import_rects,
                 Screen::NowPlaying | Screen::Boot => &np_rects,
+                Screen::Splash => &[],
             };
             rects
                 .iter()
@@ -1307,6 +1359,11 @@ async fn main() {
                         // `captionsFor("boot")`): the same handler, with
                         // playback no-ops while the queue is empty.
                         Screen::NowPlaying | Screen::Boot => press_np_chip(&mut app, &mut core, p),
+                        Screen::Splash => {
+                            // A click skips the splash (min-time guard
+                            // lives in the update loop).
+                            app.splash_skip = true;
+                        }
                     }
                 }
             }
@@ -1355,7 +1412,7 @@ async fn main() {
             match app.screen {
                 // No card/grid snapshot exists on the boot or empty
                 // screens — the seam stays silent there.
-                Screen::Boot | Screen::Empty => {}
+                Screen::Boot | Screen::Empty | Screen::Splash => {}
                 Screen::NowPlaying => {
                     let json = snapshot::snapshot_json(
                         &app.scene,
@@ -1403,16 +1460,36 @@ async fn main() {
                 fullscreen_on = !fullscreen_on;
                 set_fullscreen(fullscreen_on);
             }
-            if is_key_pressed(KeyCode::O) {
+            if is_key_pressed(KeyCode::O) && app.screen != Screen::Splash {
                 app.options.open(app.sim_t);
             }
             match app.screen {
+                Screen::Splash => {
+                    // Confirm/back inputs skip the splash (the
+                    // MIN_SKIP_MS guard lives in the update loop); the
+                    // menu and other per-screen bindings stay dormant
+                    // until it ends.
+                    if is_key_pressed(KeyCode::Space)
+                        || is_key_pressed(KeyCode::Enter)
+                        || is_key_pressed(KeyCode::Escape)
+                    {
+                        app.splash_skip = true;
+                    }
+                }
                 Screen::Boot => {
                     // Web: Esc from boot opens the channel grid; the NP
                     // chip set is shown but playback has no queue yet.
                     if is_key_pressed(KeyCode::Escape) {
                         app.ch.open(app.sim_t);
                         app.screen = Screen::Channels;
+                    }
+                    if is_key_pressed(KeyCode::C) {
+                        // `[C] Add Music` — same import action as the boot
+                        // caption chip and the NowPlaying binding (web
+                        // parity: App.tsx "c"/"C" → runAction("add") has
+                        // no screen gate). Swallowed while the boot scan
+                        // runs (`start_import`'s guard).
+                        app.start_import(&mut core);
                     }
                 }
                 Screen::Empty => {
@@ -1445,6 +1522,15 @@ async fn main() {
                         // `[F] Add to Favourites` (PSP stick-up): persisted
                         // against the app-level favourites set (Phase 9).
                         toggle_np_favourite(&mut app, &mut core);
+                    }
+                    if is_key_pressed(KeyCode::C) {
+                        // `[C] Add Music` — the same import action as the
+                        // caption chip (`press_np_chip`'s Add Music branch):
+                        // native folder picker, then scan + analyze (web
+                        // parity: App.tsx "c"/"C" → runAction("add") →
+                        // doImport). Swallowed while an update runs or the
+                        // picker is already open (`start_import`'s guard).
+                        app.start_import(&mut core);
                     }
                     if is_key_pressed(KeyCode::Escape) {
                         if app.scene.pending.is_some() {
@@ -1655,6 +1741,8 @@ fn press_chip_back(app: &mut App) {
         // Empty: the web back action is a no-op on this screen.
         Screen::Empty => {}
         Screen::Channels => {}
+        // Splash: no back action (any input already skips it).
+        Screen::Splash => {}
     }
 }
 
@@ -1665,6 +1753,8 @@ fn press_chip_select(app: &mut App, core: &mut AppCore) {
         // No selection exists on the boot/empty screens (web: the
         // select action is a no-op there).
         Screen::Boot | Screen::Empty => {}
+        // Splash: no selection (input skips it).
+        Screen::Splash => {}
     }
 }
 
@@ -2183,6 +2273,21 @@ fn draw_frame(app: &mut App, renderer: &mut Renderer, artwork: &ArtworkMap) {
         0.0
     };
     renderer.begin_scene();
+    // Startup splash owns the whole frame (UI_SPEC §10): no NP cards,
+    // furniture or chips — the screens must never visually mix.
+    // `sim_t` is MILLISECONDS; the splash clock (hue cycle, ribbon
+    // phase, crest drift) runs in SECONDS.
+    if app.screen == Screen::Splash {
+        let t = (app.sim_t / 1000.0) as f32;
+        renderer.draw_splash(
+            t,
+            splash::hue_phase(t),
+            splash::fade_alpha(app.sim_t, app.splash_fadeout),
+            splash::crest_x(t),
+        );
+        renderer.blit(fit);
+        return;
+    }
     // Boot/Empty screens show no card stack (the web unmounts the
     // Now-Playing content with an empty queue): clear the scene cards
     // edge-triggered.
@@ -2317,7 +2422,7 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
     // Shot mode has no engine: an empty artwork map — every card draws
     // its placeholder cover, exactly as before the on-demand art change.
     let no_art = ArtworkMap::new();
-    let sim_t: f64 = match state.as_str() {
+    let mut sim_t: f64 = match state.as_str() {
         // ---- now-playing (unchanged from Phase 2–5) ----
         "idle" => {
             app.screen = Screen::NowPlaying;
@@ -2519,6 +2624,17 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
             }
         }
         // ---- Phase 10 sweep: boot / empty / update screens ----
+        // Startup splash mid-hold (UI_SPEC §10; R-8 PPSSPP reference).
+        "splash" => {
+            app.screen = Screen::Splash;
+            1_500.0
+        }
+        // Same, late in the hue cycle (animation gate: the two splash
+        // shots must differ in hue and ribbon phase).
+        "splash_hue" => {
+            app.screen = Screen::Splash;
+            9_000.0
+        }
         "boot" => {
             // Web boot screen (App.tsx initial state): backdrop + water
             // + clock + the now-playing caption set while the engine
@@ -2573,6 +2689,17 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
             std::process::exit(2);
         }
     };
+    // Optional time override (`--t <ms>`): pin any shot state to an
+    // arbitrary sim time — the frame-by-frame fidelity loop against the
+    // R-8 captures renders the splash at matched timestamps this way.
+    if let Some(v) = args
+        .iter()
+        .position(|a| a == "--t")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse::<f64>().ok())
+    {
+        sim_t = v;
+    }
     app.sim_t = sim_t;
     app.scene.update(sim_t);
     // Caption set follows the staged candidate (matches the interactive loop).
@@ -2584,71 +2711,89 @@ async fn run_shot(args: &[String], shot_idx: usize, renderer: &mut Renderer) {
     let grid_on = app.screen == Screen::Channels;
     let dim = if grid_on { app.ch.np_dim(sim_t) } else { 0.0 };
     renderer.begin_scene();
-    if matches!(app.screen, Screen::Boot | Screen::Empty) && !app.scene.is_empty() {
-        app.scene.clear_cards();
-    }
-    renderer.draw_np(
-        &app.scene,
-        &app.queue,
-        &no_art,
-        app.queue_entry,
-        water_t,
-        dim,
-    );
-    if app.screen == Screen::NowPlaying || grid_on {
-        renderer.draw_np_furniture(
-            &app.npv,
-            app.scene.pending.unwrap_or(app.scene.pos),
-            &app.queue,
-            app.membership,
-            hue_index(app.backdrop),
-            dim,
-            sim_t,
+    if app.screen == Screen::Splash {
+        // Startup splash shot (UI_SPEC §10): the same frame the
+        // interactive loop draws (sim_t is ms; splash clock is s).
+        let t = (sim_t / 1000.0) as f32;
+        renderer.draw_splash(
+            t,
+            splash::hue_phase(t),
+            splash::fade_alpha(sim_t, app.splash_fadeout),
+            splash::crest_x(t),
         );
-    }
-    if grid_on {
-        renderer.draw_scrim(app.ch.scrim(sim_t));
-        renderer.draw_grid(
-            &app.ch,
-            sim_t,
-            app.hover_chip,
-            app.pressed_chip,
-            app.settings.show_captions && !app.options.open,
-        );
+        renderer.blit(fit);
     } else {
-        if app.screen == Screen::Empty {
-            renderer.draw_empty_card();
+        if matches!(app.screen, Screen::Boot | Screen::Empty) && !app.scene.is_empty() {
+            app.scene.clear_cards();
         }
-        if app.settings.show_captions && !app.options.open {
-            let chips: Vec<npview::Chip> = match app.screen {
-                Screen::Empty => npview::NpView::import_chips(),
-                _ => app.npv.chips(sim_t),
-            };
-            renderer.draw_np_chips(&chips, app.hover_chip, app.pressed_chip);
+        renderer.draw_np(
+            &app.scene,
+            &app.queue,
+            &no_art,
+            app.queue_entry,
+            water_t,
+            dim,
+        );
+        if app.screen == Screen::NowPlaying || grid_on {
+            renderer.draw_np_furniture(
+                &app.npv,
+                app.scene.pending.unwrap_or(app.scene.pos),
+                &app.queue,
+                app.membership,
+                hue_index(app.backdrop),
+                dim,
+                sim_t,
+            );
         }
+        if grid_on {
+            renderer.draw_scrim(app.ch.scrim(sim_t));
+            renderer.draw_grid(
+                &app.ch,
+                sim_t,
+                app.hover_chip,
+                app.pressed_chip,
+                app.settings.show_captions && !app.options.open,
+            );
+        } else {
+            if app.screen == Screen::Empty {
+                renderer.draw_empty_card();
+            }
+            if app.settings.show_captions && !app.options.open {
+                let chips: Vec<npview::Chip> = match app.screen {
+                    Screen::Empty => npview::NpView::import_chips(),
+                    _ => app.npv.chips(sim_t),
+                };
+                renderer.draw_np_chips(&chips, app.hover_chip, app.pressed_chip);
+            }
+        }
+        if app.update.active {
+            if app.screen == Screen::Empty && app.update.kind == UpdateKind::Scan {
+                renderer.draw_update_card(
+                    app.update.done,
+                    app.update.total,
+                    app.update.errors,
+                    1.0,
+                );
+            } else {
+                renderer.draw_update_indicator(sim_t, &app.update.status_text());
+            }
+        }
+        let clock_s = clock_text(false);
+        renderer.draw_furniture(
+            if app.options.open {
+                Some((&app.options, &app.settings))
+            } else {
+                None
+            },
+            if app.settings.show_clock && app.screen != Screen::Empty {
+                Some(clock_s.as_str())
+            } else {
+                None
+            },
+            sim_t,
+        );
+        renderer.blit(fit);
     }
-    if app.update.active {
-        if app.screen == Screen::Empty && app.update.kind == UpdateKind::Scan {
-            renderer.draw_update_card(app.update.done, app.update.total, app.update.errors, 1.0);
-        } else {
-            renderer.draw_update_indicator(sim_t, &app.update.status_text());
-        }
-    }
-    let clock_s = clock_text(false);
-    renderer.draw_furniture(
-        if app.options.open {
-            Some((&app.options, &app.settings))
-        } else {
-            None
-        },
-        if app.settings.show_clock && app.screen != Screen::Empty {
-            Some(clock_s.as_str())
-        } else {
-            None
-        },
-        sim_t,
-    );
-    renderer.blit(fit);
 
     if state.starts_with("np_marquee") {
         // Debug seam: the exact captured scroll phase — `(offset,
@@ -2710,6 +2855,44 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].key, "Space");
         assert_eq!(c[0].desc, "Import Music…");
+    }
+
+    /// `[C] Add Music` parity (UI_SPEC §now-playing captions, web
+    /// controls.ts desktop table): the strip carries the C chip, and its
+    /// action — the same `start_import` the `C` key binding calls — opens
+    /// the native folder picker, and is swallowed while an update runs or
+    /// the picker is already open. Headless-safe: the picker thread always
+    /// reports back exactly one value (`None` without a dialog backend)
+    /// and never fabricates a folder (picker.rs honesty contract).
+    #[test]
+    fn add_music_chip_opens_the_folder_picker() {
+        let root = std::env::temp_dir().join(format!("mw-poc-addmusic-{}", std::process::id()));
+        let mut core = AppCore::new(root.clone(), None);
+        let mut app = App::new(false);
+        app.screen = Screen::NowPlaying;
+
+        // The strip the `C` key mirrors: a chip keyed "C", desc "Add Music".
+        let chips = app.npv.chips(app.sim_t);
+        let i = chips.iter().position(|c| c.key == "C").expect("C chip");
+        assert_eq!(chips[i].desc, "Add Music");
+
+        // Click parity: the chip action opens the picker (one receiver).
+        press_np_chip(&mut app, &mut core, i);
+        assert!(app.pick.is_some(), "Add Music chip did not open the picker");
+
+        // Guard parity (shared with the `C` key via `start_import`): the
+        // action is swallowed while an update runs — no picker spawns.
+        app.pick = None; // drop the first receiver (the UI drains it live)
+        app.update.active = true;
+        press_np_chip(&mut app, &mut core, i);
+        assert!(
+            app.pick.is_none(),
+            "import started while an update is active"
+        );
+        app.update.active = false;
+
+        core.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The hit-rect convention shared by `chip_at` and the empty-card

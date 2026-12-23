@@ -17,6 +17,7 @@ reimplementations derived from the specs in `docs/UI_SPEC.md`.
 | R-5 | Sony official JP site, archived 2012-01-04: `web.archive.org/web/20120104145251/http://www.playstation.com/psp-app/sensme/jp/` | text + same 2 thumbnails | JP naming (おまかせチャンネル), same screens |
 | R-6 | **Product-owner captures** (iPhone photos + Live Photo videos of a real PSP running SensMe channels v1.50), 2026-11-25, 19 photo/video pairs in `references-local/` (never committed) | analyzed | all screens: carousel (Favourites/Extreme/Newly Added/Lounge/Emotional/Dance), now-playing ×8 (incl. placeholder art, dot-grid backdrop), options menu + 3 submenus, update state, XMB context. Rectified 480×272 analysis copies + palette/geometry measurements in the scratch dir; drove `docs/UI_SPEC.md` and `contracts/design-tokens/` |
 | R-7 | **Product-owner PSP capture** (channel-selection screen, shared in the dev session 2026-12-22; studied only, never committed — AGENTS §7). R-6 carousel footage (IMG_7503/7504/7506 frames) re-reviewed alongside it | image | grid geometry: tiles are wide rectangles (≈ 1.4:1), not squares; the pre-selected (playing) card renders in the FRONT row, center column, with the channel name + reflection directly below (name pinned under the bottom row). Correction (operator, 2026-12-22): the front-row selection is a property of WHICH channel was playing, not a row rule — rows follow the manual order with no swap (time-of-day above Shuffle All) |
+| R-8 | **PPSSPP capture of the retail EBOOT** (this machine, 2026-12-23): SensMe Channels v1.00 (NPIA00013) booted in PPSSPP 1.20 with the product owner's retail `EBOOT_retail.PBP`; 4 fps screen captures of the full boot (scratch dir `C:\Users\Public\sensme_boot_caps\`, never committed) | boot/attract screen: hue-cycling diagonal color field, layered wave ribbons + travelling crest flare, diffuse specks, SensMe logo lower-left with floor reflection; empty-library dialog over it; no movie-based splash (binary has no PSMF/MPEG import and no embedded splash asset — the screen is drawn live). The product-owner's separate `demo_ref_video.MOV` records audio during the opening; its exact sound is not shipped or reconstructed. Drove UI_SPEC §10 (clean-room Moodwave visual/audio implementation) |
 
 ## What R-1 thumbnails show (low-res, used for layout only)
 
@@ -39,6 +40,7 @@ reimplementations derived from the specs in `docs/UI_SPEC.md`.
 | Now playing | R-1 cp2, R-6 ×8 (incl. placeholder art + dot-grid backdrop) |
 | Options menu + submenus | R-6 ×4 |
 | Update/analysis state | R-6 ×1 |
+| Startup/attract screen | R-8 (recreated as the Moodwave opening, UI_SPEC §10) |
 | XMB context (out of scope) | R-4, R-6 ×1 |
 | Help screen | not captured — documented deviation in UI_SPEC §5 |
 | Empty-channel state | not captured — behavior spec from R-2 only |

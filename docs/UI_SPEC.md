@@ -410,6 +410,69 @@ any screen or animation (product-owner request 2026-11-27):
   suppressed overscroll and tap-highlight: no double-tap zoom, no
   pull-to-refresh, no flash on tap.
 
+## 10. Startup splash (Moodwave opening)
+
+References: R-8 (`docs/UI_REFERENCES/PROVENANCE.md` — PPSSPP captures of the
+retail SensMe Channels v1.00 boot on this machine), product-owner approval
+2026-12-23 ("go" — Moodwave branding, native shell first, PWA later).
+
+The original app's own opening is an attract screen: a hue-cycling gradient
+backdrop, wave ribbons with a travelling crest flare and star specks, logo
+lower-left with a floor reflection. On real hardware the boot went
+black (engine load) → UI, and the PSP firmware gameboot is not ours to
+recreate (AGENTS §7). We use the attract-screen language as the boot
+opening — a documented extension, since the original has no boot splash to
+copy (the black load phase stays black here too; the splash covers it).
+
+Backdrop (all values from `tokens.splash`; clean-room recreation of R-8 —
+the original binary ships no movie and no splash asset, it draws live):
+- Full-screen diagonal gradient, hue rotating once per `hueCycleS` 16 s
+  from `huePhase0` 0.38. The original capture's roughly 0.05 hue/s sweep is
+  retained as the reference; the native opening uses the shorter cycle so
+  the transition remains visible during its hold.
+- Five drifting wave ribbons (thin sharp light trails, core + halo) at
+  `waveY` 0.52 with amplitude `waveAmp` 0.07, phase speed `waveSpeed`
+  1.1 rad/s (per-ribbon factor 0.8 + 0.28·k in the shader); envelope +
+  hump anchored at the crest (R-8: strands concentrate mid-screen, hump
+  rises under the flare); the bright lens-flare crest is near-stationary
+  (`crestSpeed` 0.01 — measured 0.70→0.66 over 7 s), riding ribbon 1
+  (same phase); sparse twinkling star specks. A soft glow pool sits in
+  the lower-right of the color field (the reference's bright corner).
+
+Brand mark (AGENTS §7: Moodwave, never the SensMe logo):
+- The twelve `dotPalette` bars rising and falling as a wave (the web mark's
+  motion), beside the "Moodwave" wordmark (Source Sans 3 white, the §0
+  clean-room stand-in), lower-left at (`logoX` 0.11, `logoY` 0.79 — R-8
+  wordmark bottom ≈0.80).
+- Mirrored floor reflection at 0.08 alpha (R-8's is fainter than the grid
+  name's 0.25).
+
+Timing & behaviour:
+- Black 0 → fade-in `fadeInMs` 1500 (R-8: black → full alpha ≈1.5 s) →
+  hold `holdMs` 7000 → fade-out
+  `fadeOutMs` 450 → landing screen (now-playing / empty via the existing
+  `boot_land`). The splash covers the engine load; it resolves only once
+  the engine is ready AND the hold elapsed.
+- Any confirm/back input (◯/✕, Space/Enter/Esc, click) skips after
+  `splash::MIN_SKIP_MS` 600 ms.
+- Startup audio: original synthesized soundscape (`jingle.rs` — deterministic
+  PCM, mono 44.1 kHz, `jingleMs` 9000) on the first splash frame. Synthesis
+  runs on a background worker (`play_jingle` spawns, `update_jingle` polls
+  non-blocking each frame) so the ~400 kB render never stalls the first
+  frame — an earlier in-thread synth froze the splash visibly. The
+  product-owner capture contains audio throughout the opening; its recording
+  cannot ship (AGENTS §7). This clean-room sound is a tonal interpretation,
+  not a claim about the original's audio implementation or a recreation of
+  its exact notes.
+- Scope: native (macroquad) shell first; the PWA port is a later phase.
+  Shot/bench mode is unaffected (deterministic captures skip the splash);
+  `--shot splash` pins t = 1500 ms for the fidelity gate.
+
+Fidelity checklist: [x] layout [x] color [x] typography [x] icons
+[x] animation timing [x] behavior — layout/colors/icons scored against R-8
+frames; behavior gated by `splash.rs`/`jingle.rs` unit tests. The synthesized
+audio remains an original approximation and needs listening review on device.
+
 ## Fidelity gate bookkeeping (AGENTS.md §6)
 
 Each screen above carries a checklist; 4d scores every item against

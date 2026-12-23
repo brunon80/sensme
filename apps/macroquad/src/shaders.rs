@@ -1100,6 +1100,243 @@ pub fn load_scrim_material() -> Material {
 }
 
 // ---------------------------------------------------------------------------
+// Splash material (startup splash backdrop, UI_SPEC §10)
+// ---------------------------------------------------------------------------
+//
+// The R-8 PPSSPP and product-owner captures show a hue-cycling, diagonal
+// color field, layered light-trail ribbons, a travelling crest flare and
+// diffuse specks. Everything here is procedural and clean-room. Premultiplied
+// composite, same as the water material.
+
+pub const SPLASH_FRAG_GLSL: &str = r#"#version 100
+precision highp float;
+varying vec2 uv;
+uniform float uTime;    // seconds since splash start
+uniform float uHue;     // 0..1 hue-wheel phase
+uniform float uFade;    // 0..1 global alpha (fade-in / fade-out)
+uniform float uWaveY;   // ribbon band centre, fraction from top
+uniform float uWaveAmp; // ribbon amplitude, fraction of height
+uniform float uWaveSpeed; // ribbon phase speed (rad/s base)
+uniform float uCrest;   // crest flare x position, 0..1
+uniform float uFlip;    // Metal v-origin compensation (1 on Metal, 0 on GL)
+
+vec3 hue2rgb(float h) {
+  // Standard hue wheel: 0=red, 1/3=green, 2/3=blue (calibrated against
+  // the R-8 frames: hue 0.41..0.51 must read green→teal).
+  float r = abs(h * 6.0 - 3.0) - 1.0;
+  float g = 2.0 - abs(h * 6.0 - 2.0);
+  float b = 2.0 - abs(h * 6.0 - 4.0);
+  return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+float hash21(vec2 p) {
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
+}
+void main() {
+  float v = mix(uv.y, 1.0 - uv.y, uFlip);
+  float y = 1.0 - v;    // fraction from top, backend-independent
+  float x = uv.x;
+
+  // The color field runs diagonally: dark at the upper-left, bright toward
+  // the lower-right, with the hue changing across both axes.
+  float hue = fract(uHue + x * 0.055 - y * 0.025);
+  vec3 tint = hue2rgb(hue);
+  float diagonal = clamp(0.65 * x + 0.35 * y, 0.0, 1.0);
+  float glow = exp(-pow((x - 0.82) / 0.62, 2.0)
+                 - pow((y - 0.55) / 0.72, 2.0));
+  float lum = 0.06 + 0.35 * diagonal + 0.36 * glow;
+  vec3 col = tint * lum;
+  col = mix(col, vec3(0.76, 0.86, 1.0) * lum, glow * 0.14);
+
+  // Wave ribbons: envelope and hump anchored at the crest (R-8: the
+  // strands concentrate mid-screen and the hump rises under the flare,
+  // edges near-flat), thin sharp light trails.
+  float wy = 1.0 - uWaveY;
+  float env = 0.22 + 0.78 * exp(-pow((x - uCrest) / 0.40, 2.0));
+  float hump = 0.05 * exp(-pow((x - uCrest) / 0.12, 2.0));
+  float rib = 0.0;
+  for (int k = 0; k < 5; k++) {
+    float fk = float(k);
+    float ph = uTime * uWaveSpeed * (0.8 + 0.28 * fk) + fk * 1.35;
+    float yc = wy + hump + (fk - 2.0) * 0.012
+           + uWaveAmp * env * (0.7 * sin(x * 6.3 + ph)
+                             + 0.25 * sin(x * 11.0 - ph * 1.37));
+    float d = y - yc;
+    float sig = 0.003 + 0.001 * fk;
+    float core = exp(-d * d / (2.0 * sig * sig));
+    float halo = exp(-d * d / 0.0025);
+    rib += core * (0.34 - 0.035 * fk) + halo * (0.08 - 0.01 * fk);
+  }
+  col += vec3(0.82, 0.92, 1.0) * rib * 0.92;
+
+  // Crest flare: compact bright core + narrow streak, riding ribbon 1
+  // (same phase) so it sits on the hump apex like the reference.
+  float ph1 = uTime * uWaveSpeed * 1.5 + 2.1;
+  float cy = wy + 0.05
+           + uWaveAmp * (0.6 * sin(uCrest * 6.3 + ph1)
+                       + 0.4 * sin(uCrest * 11.0 - ph1 * 1.37));
+  vec2 dv = vec2(x - uCrest, y - cy);
+  col += vec3(1.0, 0.98, 0.90) * exp(-dot(dv, dv) / 0.0025);
+  col += vec3(1.0, 0.97, 0.88)
+       * exp(-pow((y - cy) / 0.006, 2.0))
+       * exp(-pow((x - uCrest) / 0.18, 2.0)) * 0.34;
+
+  // Diffuse, softly twinkling light specks across the color field.
+  vec2 cell = vec2(x, y) * vec2(20.0, 12.0);
+  vec2 id = floor(cell);
+  vec2 c = fract(cell) - 0.5;
+  float h = hash21(id);
+  float speck = exp(-dot(c, c) / 0.018) * step(0.91, h);
+  col += vec3(0.82, 0.91, 1.0) * speck
+       * (0.035 + 0.025 * sin(uTime * 1.7 + h * 40.0));
+
+  col *= uFade;
+  gl_FragColor = vec4(col, uFade);
+}
+"#;
+
+pub const SPLASH_MSL: &str = r#"#include <metal_stdlib>
+using namespace metal;
+
+struct Uniforms {
+  float4x4 Projection; // @0
+  float4x4 Model;      // @64
+  float4 _Time;        // @128
+  float uTime;         // @144
+  float uHue;          // @148
+  float uFade;         // @152
+  float uWaveY;        // @156
+  float uWaveAmp;      // @160
+  float uWaveSpeed;    // @164
+  float uCrest;        // @168
+  float uFlip;         // @172
+};
+
+struct Vertex {
+  float3 position [[attribute(0)]];
+  float2 texcoord [[attribute(1)]];
+};
+
+struct RasterizerData {
+  float4 position [[position]];
+  float2 uv [[user(locn0)]];
+};
+
+vertex RasterizerData vertexShader(Vertex v [[stage_in]], constant Uniforms& u [[buffer(0)]]) {
+  RasterizerData out;
+  out.position = u.Projection * u.Model * float4(v.position, 1.0);
+  out.uv = v.texcoord;
+  return out;
+}
+
+static float3 hue2rgb(float h) {
+  // Standard hue wheel (mirrors the GLSL version; calibrated against
+  // the R-8 frames: hue 0.41..0.51 must read green→teal).
+  float r = abs(h * 6.0 - 3.0) - 1.0;
+  float g = 2.0 - abs(h * 6.0 - 2.0);
+  float b = 2.0 - abs(h * 6.0 - 4.0);
+  return clamp(float3(r, g, b), 0.0, 1.0);
+}
+
+static float hash21(float2 p) {
+  p = fract(p * float2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
+}
+
+fragment float4 fragmentShader(RasterizerData in [[stage_in]], constant Uniforms& u [[buffer(0)]]) {
+  float v = mix(in.uv.y, 1.0 - in.uv.y, u.uFlip);
+  float y = 1.0 - v;
+  float x = in.uv.x;
+
+  float hue = fract(u.uHue + x * 0.055 - y * 0.025);
+  float3 tint = hue2rgb(hue);
+  float diagonal = clamp(0.65 * x + 0.35 * y, 0.0, 1.0);
+  float glow = exp(-pow((x - 0.82) / 0.62, 2.0)
+                 - pow((y - 0.55) / 0.72, 2.0));
+  float lum = 0.06 + 0.35 * diagonal + 0.36 * glow;
+  float3 col = tint * lum;
+  col = mix(col, float3(0.76, 0.86, 1.0) * lum, glow * 0.14);
+
+  float wy = 1.0 - u.uWaveY;
+  float env = 0.22 + 0.78 * exp(-pow((x - u.uCrest) / 0.40, 2.0));
+  float hump = 0.05 * exp(-pow((x - u.uCrest) / 0.12, 2.0));
+  float rib = 0.0;
+  for (int k = 0; k < 5; k++) {
+    float fk = float(k);
+    float ph = u.uTime * u.uWaveSpeed * (0.8 + 0.28 * fk) + fk * 1.35;
+    float yc = wy + hump + (fk - 2.0) * 0.012
+           + u.uWaveAmp * env * (0.7 * sin(x * 6.3 + ph)
+                               + 0.25 * sin(x * 11.0 - ph * 1.37));
+    float d = y - yc;
+    float sig = 0.003 + 0.001 * fk;
+    float core = exp(-d * d / (2.0 * sig * sig));
+    float halo = exp(-d * d / 0.0025);
+    rib += core * (0.34 - 0.035 * fk) + halo * (0.08 - 0.01 * fk);
+  }
+  col += float3(0.82, 0.92, 1.0) * rib * 0.92;
+
+  float ph1 = u.uTime * u.uWaveSpeed * 1.5 + 2.1;
+  float cy = wy + 0.05
+           + u.uWaveAmp * (0.6 * sin(u.uCrest * 6.3 + ph1)
+                         + 0.4 * sin(u.uCrest * 11.0 - ph1 * 1.37));
+  float2 dv = float2(x - u.uCrest, y - cy);
+  col += float3(1.0, 0.98, 0.90) * exp(-dot(dv, dv) / 0.0025);
+  col += float3(1.0, 0.97, 0.88)
+       * exp(-pow((y - cy) / 0.006, 2.0))
+       * exp(-pow((x - u.uCrest) / 0.18, 2.0)) * 0.34;
+
+  float2 cell = float2(x, y) * float2(20.0, 12.0);
+  float2 id = floor(cell);
+  float2 c = fract(cell) - 0.5;
+  float h = hash21(id);
+  float speck = exp(-dot(c, c) / 0.018) * step(0.91, h);
+  col += float3(0.82, 0.91, 1.0) * speck
+       * (0.035 + 0.025 * sin(u.uTime * 1.7 + h * 40.0));
+
+  col *= u.uFade;
+  return float4(col, u.uFade);
+}
+"#;
+
+pub fn splash_uniforms() -> Vec<UniformDesc> {
+    [
+        "uTime",
+        "uHue",
+        "uFade",
+        "uWaveY",
+        "uWaveAmp",
+        "uWaveSpeed",
+        "uCrest",
+        "uFlip",
+    ]
+    .iter()
+    .map(|n| UniformDesc::new(n, UniformType::Float1))
+    .collect()
+}
+
+pub fn load_splash_material() -> Material {
+    macroquad::material::load_material(
+        source(UV_VERT_GLSL, SPLASH_FRAG_GLSL, SPLASH_MSL),
+        MaterialParams {
+            uniforms: splash_uniforms(),
+            textures: vec![],
+            pipeline_params: PipelineParams {
+                // Premultiplied composite, same as the water material.
+                color_blend: Some(macroquad::miniquad::BlendState::new(
+                    macroquad::miniquad::Equation::Add,
+                    BlendFactor::One,
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                ..Default::default()
+            },
+        },
+    )
+    .expect("splash material: shader must compile")
+}
+
+// ---------------------------------------------------------------------------
 // Blit material (scene render target → window, letterboxed)
 // ---------------------------------------------------------------------------
 

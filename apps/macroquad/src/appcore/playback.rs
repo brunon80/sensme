@@ -26,7 +26,11 @@ use rodio::Source;
 #[cfg(feature = "playback")]
 use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(feature = "playback")]
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+#[cfg(feature = "playback")]
 use std::sync::Arc;
+#[cfg(feature = "playback")]
+use std::thread;
 #[cfg(feature = "playback")]
 use std::time::Duration;
 
@@ -189,6 +193,12 @@ pub struct Playback {
     _stream: Option<rodio::OutputStream>,
     handle: Option<rodio::OutputStreamHandle>,
     sink: Option<rodio::Sink>,
+    /// Short-lived sink for the startup soundscape (UI_SPEC §10). Kept alive
+    /// until the buffer ends; replaced (not queued) on re-play so a
+    /// second launch never stacks sounds.
+    jingle_sink: Option<rodio::Sink>,
+    /// Generated off the render thread; consumed once the PCM is ready.
+    jingle_pending: Option<Receiver<Vec<f32>>>,
     /// Live gain retarget signal for the current sink (ADR-018): `None` when
     /// nothing is playing.
     gain_signal: Option<Arc<GainSignal>>,
@@ -214,6 +224,8 @@ impl Playback {
                 _stream: Some(stream),
                 handle: Some(handle),
                 sink: None,
+                jingle_sink: None,
+                jingle_pending: None,
                 gain_signal: None,
                 last_gain: 1.0,
                 device_error: None,
@@ -224,6 +236,8 @@ impl Playback {
                 _stream: None,
                 handle: None,
                 sink: None,
+                jingle_sink: None,
+                jingle_pending: None,
                 gain_signal: None,
                 last_gain: 1.0,
                 device_error: Some(e.to_string()),
@@ -270,6 +284,50 @@ impl Playback {
         self.last_gain = gain;
         self.current_path = Some(path.to_string());
         self.playing = true;
+        Ok(())
+    }
+
+    /// Start synthesizing the startup soundscape without blocking rendering.
+    pub fn play_jingle(&mut self) -> Result<(), String> {
+        self.handle.as_ref().ok_or_else(|| {
+            self.device_error
+                .clone()
+                .unwrap_or_else(|| "no audio device".to_string())
+        })?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("moodwave-startup-audio".to_string())
+            .spawn(move || {
+                let _ = tx.send(crate::jingle::synth());
+            })
+            .map_err(|e| format!("start startup audio synthesis: {e}"))?;
+        self.jingle_pending = Some(rx);
+        Ok(())
+    }
+
+    /// Queue the synthesized startup sound once the background worker has
+    /// finished. Called on the UI thread; empty polls never wait.
+    pub fn update_jingle(&mut self) -> Result<(), String> {
+        let samples = match self.jingle_pending.as_ref() {
+            Some(rx) => match rx.try_recv() {
+                Ok(samples) => samples,
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => {
+                    self.jingle_pending = None;
+                    return Err("startup audio synthesis worker stopped".to_string());
+                }
+            },
+            None => return Ok(()),
+        };
+        self.jingle_pending = None;
+        let handle = self
+            .handle
+            .as_ref()
+            .ok_or_else(|| "audio device closed before startup sound was ready".to_string())?;
+        let src = rodio::buffer::SamplesBuffer::new(1, crate::jingle::SAMPLE_RATE, samples);
+        let sink = rodio::Sink::try_new(handle).map_err(|e| format!("startup audio: {e}"))?;
+        sink.append(src);
+        self.jingle_sink = Some(sink);
         Ok(())
     }
 
@@ -356,6 +414,19 @@ impl Playback {
             .device_error
             .clone()
             .unwrap_or_else(|| format!("no audio device for {path}")))
+    }
+
+    /// No audio support in this build: return the reason instead of
+    /// silently claiming that the startup sound played.
+    pub fn play_jingle(&mut self) -> Result<(), String> {
+        Err(self
+            .device_error
+            .clone()
+            .unwrap_or_else(|| "built without audio support (`playback` feature)".to_string()))
+    }
+
+    pub fn update_jingle(&mut self) -> Result<(), String> {
+        Ok(())
     }
 
     pub fn set_gain(&mut self, _gain: f32) {}

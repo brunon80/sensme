@@ -101,6 +101,9 @@ pub struct Renderer {
     /// identical to the default material — only the scroll clipping is
     /// added.
     pub text_clip_mat: Material,
+    /// Startup-splash backdrop (UI_SPEC §10): hue-cycling gradient +
+    /// wave ribbons + crest flare + star specks, all procedural.
+    pub splash_mat: Material,
     /// Card-reflection render target (GL-oriented on both backends).
     /// 1:1 with the scene RT below rt_scale 2 (the frozen 480×272
     /// baselines sample it exactly); half resolution per axis from
@@ -327,6 +330,7 @@ impl Renderer {
             scrim_mat: shaders::load_scrim_material(),
             blit_mat: shaders::load_blit_material(),
             text_clip_mat: shaders::load_textclip_material(),
+            splash_mat: shaders::load_splash_material(),
             rt: rt.clone(),
             scene_rt: scene_rt.clone(),
             card_cam: CardCamera::new(aspect),
@@ -863,8 +867,12 @@ impl Renderer {
         self.draw_text(&self.name_font, size, name, x, y, alpha, WHITE);
         // Floor reflection: mirrored copy below the box bottom, opacity
         // 0.25 (styles.css `.carousel-name-reflect`; the mask fade is a
-        // documented approximation — constant alpha).
-        let refl = self.text_cam(2.0 * box_bottom, box_bottom - CANVAS_H);
+        // documented approximation — constant alpha). The flip camera
+        // needs a 1:1 negative-height rect anchored at 2·axis
+        // (`screen(y) = 2·axis − y`); with `axis − CANVAS_H` as the
+        // height the axis drifts and the copy lands nowhere near the
+        // name (same fix as the splash logo, draw_splash_logo).
+        let refl = self.text_cam(2.0 * box_bottom, 2.0 * box_bottom - CANVAS_H);
         set_camera(&refl);
         self.draw_text(
             &self.name_font,
@@ -1977,6 +1985,92 @@ impl Renderer {
             .set_uniform("uColor", vec4(rgb[0], rgb[1], rgb[2], a));
         gl_use_material(&self.scrim_mat);
         draw_mesh(&color_rect_mesh(x, y, x + w, y + h));
+    }
+
+    /// Startup splash backdrop (UI_SPEC §10): the full-scene quad with
+    /// the procedural splash material, then the Moodwave brand mark +
+    /// wordmark (lower-left, floor reflection) — the R-8 attract-screen
+    /// layout with Moodwave branding. `fade` is the global alpha.
+    pub fn draw_splash(&mut self, t: f32, hue: f32, fade: f32, crest: f32) {
+        if fade <= 0.003 {
+            return;
+        }
+        set_camera(&self.ndc_cam);
+        self.splash_mat.set_uniform("uTime", t);
+        self.splash_mat.set_uniform("uHue", hue);
+        self.splash_mat.set_uniform("uFade", fade);
+        self.splash_mat
+            .set_uniform("uWaveY", tokens::splash::WAVE_Y);
+        self.splash_mat
+            .set_uniform("uWaveAmp", tokens::splash::WAVE_AMP);
+        self.splash_mat
+            .set_uniform("uWaveSpeed", tokens::splash::WAVE_SPEED);
+        self.splash_mat.set_uniform("uCrest", crest);
+        self.splash_mat
+            .set_uniform("uFlip", if metal_active() { 1.0f32 } else { 0.0f32 });
+        gl_use_material(&self.splash_mat);
+        draw_mesh(&fullscreen_quad(None));
+        gl_use_default_material();
+        self.draw_splash_logo(t, fade);
+    }
+
+    /// Moodwave brand mark: the twelve `dotPalette` bars rising and
+    /// falling as a wave, beside the wordmark, with a mirrored floor
+    /// reflection (same camera-flip trick as the grid name).
+    fn draw_splash_logo(&mut self, t: f32, fade: f32) {
+        let base_y = tokens::splash::LOGO_Y * CANVAS_H;
+        let logo_x = tokens::splash::LOGO_X * CANVAS_W;
+        let bw = 2.6f32;
+        let gap = 2.2f32;
+        // R-8 logo glyph is ≈0.17 H tall; the bar mark reads at the
+        // same visual weight (bars 0.42–1.0 × 38 ≈ 16–38 px).
+        let max_h = 38.0f32;
+        let text_x = logo_x + 12.0 * (bw + gap) + 9.0;
+        let size = 0.075 * CANVAS_H;
+        // Bar heights undulate slowly (the mark's "rising as a wave").
+        let bar_h = |i: usize| -> f32 {
+            let wob = 0.5 + 0.5 * (t * 1.3 + i as f32 * 0.62).sin();
+            max_h * (0.42 + 0.58 * wob)
+        };
+        let draw_bars = |a: f32| {
+            for i in 0..12 {
+                let c = tokens::DOT_PALETTE[i];
+                draw_rectangle(
+                    logo_x + i as f32 * (bw + gap),
+                    base_y - bar_h(i),
+                    bw,
+                    bar_h(i),
+                    Color::new(c[0], c[1], c[2], a),
+                );
+            }
+        };
+
+        let cam = self.text_cam(0.0, CANVAS_H);
+        set_camera(&cam);
+        gl_use_default_material();
+        draw_bars(fade);
+        self.draw_text(
+            &self.body_font,
+            size,
+            "Moodwave",
+            text_x,
+            base_y,
+            fade,
+            WHITE,
+        );
+
+        // Mirrored reflection below the baseline. The flip camera needs
+        // a 1:1 negative-height rect anchored so the axis stays put:
+        // `screen(y) = 2·axis − y` requires display rect (0, 2·axis, W,
+        // −CANVAS_H) — with any other height the axis drifts and the
+        // copy lands nowhere near the logo.
+        // The splash wordmark reflection is faint and soft.
+        let ra = fade * 0.08;
+        let refl_axis = base_y + 3.0;
+        let rcam = self.text_cam(2.0 * refl_axis, 2.0 * refl_axis - CANVAS_H);
+        set_camera(&rcam);
+        draw_bars(ra);
+        self.draw_text(&self.body_font, size, "Moodwave", text_x, base_y, ra, WHITE);
     }
 
     /// Clock furniture, top-right (styles.css `.clock`, `type.clock`,
