@@ -79,8 +79,9 @@ bench/                  reference classification datasets (historical;
                         the bench tooling was retired with the v1 classifier)
 baseline/               frozen web-app capture baselines (fidelity probes)
 docs/                   ARCHITECTURE, ROADMAP, TECHNICAL_DECISIONS, UI_SPEC,
-                        UI_REFERENCES, integration/ (frozen-engine phases
-                        15–22 + SensMe architecture reports)
+                        RELATED_PROJECTS, UI_REFERENCES, integration/
+                        (frozen-engine phases 15–22 + SensMe architecture
+                        reports)
 ```
 
 The native Rust app lives in `apps/macroquad/` — integrated in December 2026
@@ -88,12 +89,30 @@ from the standalone `~/projects/sensme-macroquad-poc` workspace; as a member
 of this workspace it consumes the engine crates directly through its
 `src/appcore/` layer.
 
+## Companion repositories
+
+The reverse-engineering effort that produced the frozen classifier, and the
+Macroquad PoC that became the native shell, live in sibling workspaces —
+versioned as their own **private** GitHub repositories:
+
+| Repository | Local path | What it is |
+|---|---|---|
+| [sensme-channels-re](https://github.com/brunon80/sensme-channels-re) | `~/projects/decomps/sensme_channels` | The reverse-engineering workspace: Ghidra decompiles of the PSP SensMe Channels EBOOT, phase studies (`phase2`–`phase18c`), DSP/feature specs and validation reports, golden/differential test vectors, and the **frozen `sensme-orig` engine source** vendored byte-pinned into `crates/sensme-orig/` here. |
+| [sensme-orig-draft](https://github.com/brunon80/sensme-orig-draft) | `~/projects/sensme_channels` | The earliest single-file draft of the engine port — superseded by the frozen release in `sensme-channels-re`; kept for provenance. |
+| [sensme-macroquad-poc](https://github.com/brunon80/sensme-macroquad-poc) | `~/projects/sensme-macroquad-poc` | The standalone Macroquad exploration (Phases 1–8) that validated the PSP-faithful UI in hardware and became `apps/macroquad/` in December 2026. |
+
+Full details — layout, what each repo tracks vs. keeps local-only, and the IP
+rules that govern them — in
+[docs/RELATED_PROJECTS.md](docs/RELATED_PROJECTS.md).
+
 ## Documentation
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system design, analysis pipeline, data model
 - [docs/ROADMAP.md](docs/ROADMAP.md) — phases and measurable milestones
 - [docs/TECHNICAL_DECISIONS.md](docs/TECHNICAL_DECISIONS.md) — ADR log
 - [docs/UI_SPEC.md](docs/UI_SPEC.md) — PSP-faithful UI specification (fidelity gate)
+- [docs/RELATED_PROJECTS.md](docs/RELATED_PROJECTS.md) — companion repos (RE
+  workspace, engine draft, Macroquad PoC), their GitHub links and local paths
 - [docs/integration/](docs/integration/) — frozen-engine integration record
   (discovery, decisions, audits, hardening; Phases 15–22)
 - [AGENTS.md](AGENTS.md) — engineering rules for humans and AI agents

@@ -1,6 +1,9 @@
 # Vendored crate: `sensme-orig`
 
 **Source of truth:** `/home/bruno/projects/decomps/sensme_channels/sensme-orig`
+— versioned at
+[github.com/brunon80/sensme-channels-re](https://github.com/brunon80/sensme-channels-re)
+(private repo, path `sensme-orig/` inside it).
 **Release:** `sensme-orig-0.1.0-phase14-frozen` (Phase 14 freeze)
 
 This crate is a **verbatim vendored copy** of the frozen, reverse-engineered PSP

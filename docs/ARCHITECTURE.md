@@ -19,7 +19,7 @@ ADR in `docs/TECHNICAL_DECISIONS.md`.
 │  Shells (thin; presentation + I/O only)                          │
 │  ├─ apps/web — React 18 + Three.js, core via wasm-bindgen        │
 │  │             (IndexedDB persistence, HTMLAudio playback)       │
-│  └─ native Rust app (sensme-macroquad-poc, separate repo)        │
+│  └─ apps/macroquad — native Rust shell (ex sensme-macroquad-poc) │
 │      Macroquad presentation, engine linked directly,             │
 │      SQLite persistence, rodio playback, native folder picker    │
 ├──────────────────────────────────────────────────────────────────┤
@@ -44,12 +44,14 @@ consume it today:
 - **Web** (`apps/web/`): the primary shipped shell. React + Three.js UI over
   `moodwave-wasm`; library persists in IndexedDB (ADR-016); playback via
   `HTMLAudioElement` + Media Session API (ADR-017).
-- **Native Rust app** (`sensme-macroquad-poc`, separate repo): a standalone
-  Cargo workspace that vendors the engine crates verbatim and links them
-  directly (no WASM, no browser). A typed `appcore` layer owns a worker
-  thread holding the single `Library` connection; the Macroquad UI drains
-  typed events per frame. Playback via rodio; settings/favourites persist as
-  JSON; import uses the native OS folder dialog (`rfd`).
+- **Native Rust app** (`apps/macroquad`): a Macroquad shell that links the
+  engine crates directly (no WASM, no browser). A typed `appcore` layer owns
+  a worker thread holding the single `Library` connection; the Macroquad UI
+  drains typed events per frame. Playback via rodio; settings/favourites
+  persist as JSON; import uses the native OS folder dialog (`rfd`). It grew
+  out of the standalone
+  [`sensme-macroquad-poc`](https://github.com/brunon80/sensme-macroquad-poc)
+  workspace — see [RELATED_PROJECTS.md](RELATED_PROJECTS.md).
 
 Tauri (desktop) and React Native (mobile) remain the planned shells of
 ADR-008; neither is built. The native Rust app is the de-facto desktop
